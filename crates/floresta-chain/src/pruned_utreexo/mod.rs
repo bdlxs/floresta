@@ -170,6 +170,11 @@ pub trait BlockchainInterface {
 
     fn get_chain_params(&self) -> ChainParams;
 
+    /// Read the validated accumulator at a retained fork point, if supported.
+    fn mining_stump(&self, _height: u32) -> Option<Stump> {
+        None
+    }
+
     /// Returns our current acc
     fn acc(&self) -> Stump;
 
@@ -351,6 +356,10 @@ impl<T: BlockchainInterface> BlockchainInterface for Arc<T> {
 
     fn get_chain_params(&self) -> ChainParams {
         T::get_chain_params(self)
+    }
+
+    fn mining_stump(&self, height: u32) -> Option<Stump> {
+        T::mining_stump(self, height)
     }
 
     fn acc(&self) -> Stump {

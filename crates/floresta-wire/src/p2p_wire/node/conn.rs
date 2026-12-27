@@ -233,6 +233,7 @@ where
                 user_agent: "".to_string(),
                 state: PeerStatus::Awaiting,
                 channel: requests_tx,
+                pending_blocks: Vec::new(),
                 services: ServiceFlags::NONE,
                 _last_message: Instant::now(),
                 kind,

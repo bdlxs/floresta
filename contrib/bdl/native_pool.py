@@ -10,6 +10,11 @@ from bitcoin_solo import Core, session
 
 
 class Floresta(Core):
+    async def template(self):
+        if self.cached and self.cached["previousblockhash"] != await self.call("getbestblockhash"):
+            self.cached = None
+        return await super().template()
+
     async def check(self):
         node = await self.call("getnetworkinfo")
         state = await self.call("getblockchaininfo")

@@ -1012,6 +1012,7 @@ mod tests {
                 message_times: Ema::with_half_life_50(),
                 state: PeerStatus::Ready,
                 channel: sender,
+                pending_blocks: Vec::new(),
                 services: peer_services(),
                 user_agent: "/test:0.0.0/".to_string(),
                 address: local_address(peer_id),

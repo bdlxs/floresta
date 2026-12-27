@@ -24,8 +24,9 @@ def daemon(binary, path, peer=1):
     number = port()
     cookie = path / "cookie"
     node = Floresta(number, cookie)
+    peers = peer if isinstance(peer, tuple) else (peer,)
     args = [binary, "--network", "regtest", "--data-dir", path,
-            "--disable-dns-seeds", "--connect", f"127.0.0.1:{peer}",
+            "--disable-dns-seeds", *[v for p in peers for v in ("--connect", f"127.0.0.1:{p}")],
             "--rpc-address", f"127.0.0.1:{number}", "--rpc-cookie-file", cookie,
             "--no-log-file", "--no-cfilters", "--disable-electrum",
             "--no-assume-utreexo", "--assume-valid", "0"]
@@ -45,6 +46,7 @@ def daemon(binary, path, peer=1):
             status = Path(f"/proc/{proc.pid}/status").read_text().splitlines()
             print([s for s in status if s.startswith(("VmHWM:", "VmRSS:", "RssFile:"))])
             print("Allocated bytes", sum(p.stat().st_blocks * 512 for p in path.rglob("*")))
+            node.process = proc
             yield node
         finally:
             proc.send_signal(signal.SIGINT)
@@ -240,12 +242,14 @@ def main():
                 with daemon(args.binary, Path(tmp)) as node:
                     tx, raw, roots = asyncio.run(fees(node, ref))
                 with daemon(args.binary, Path(tmp)) as node:
-                    node.request("sendrawtransaction", [tx])
-                    assert node.request("getblocktemplate", [{"rules": ["segwit"]}])["transactions"] == []
-                    assert node.request("submitblock", [raw.hex()]) == "unavailable-utreexo-proof"
+                    txid = node.request("sendrawtransaction", [tx])
                     assert node.request("getroots", []) == roots
+                    txs = node.request("getblocktemplate", [{"rules": ["segwit"]}])["transactions"]
+                    assert [item["txid"] for item in txs] == [txid]
+                    assert node.request("submitblock", [raw.hex()]) is None
+                    assert node.request("getroots", []) != roots
                     assert ref.request("submitblock", [raw.hex()]) is None
-                    print("Missing proof after restart rejected without changing roots")
+                    print("Persisted proof restored and spent after restart")
     if args.p2p:
         propagation(args.binary)
 

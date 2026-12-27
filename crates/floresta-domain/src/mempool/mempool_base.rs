@@ -18,6 +18,8 @@ use super::error::MempoolError;
 /// [`Send`] means any implementor can be wrapped in an envelope,
 /// and its ownership handed off among threads.
 pub trait MempoolBase: Send {
+    /// Remove relay entries before re-admitting transactions against a new tip.
+    fn clear_for_reorg(&mut self);
     /// Returns all transactions accepted to the Mempool.
     fn list_mempool(&self) -> Vec<Txid>;
 

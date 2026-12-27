@@ -483,6 +483,20 @@ where
             }
         };
 
+        // Peer validation remains authoritative. Never blame a peer for local
+        // checkpoint I/O failures. Restore the fork point after a header reorg.
+        let staged = if self.common.network == bitcoin::Network::Regtest {
+            if !self.common.history.current.matches(&self.common.chain) {
+                self.common.history.restore(&self.common.chain);
+            }
+            let manager = &self.common.history;
+            manager
+                .current
+                .advance(&block, &proof, &del_hashes, manager.limit())
+                .filter(|next| manager.stage(next, &block).is_ok())
+        } else {
+            None
+        };
         if let Err(err) = self.chain.connect_block(&block, proof, inputs, del_hashes) {
             return self.handle_process_block_error(
                 WireError::Blockchain(err),
@@ -492,6 +506,20 @@ where
             );
         }
 
+        if let Some(next) = staged {
+            if self.common.chain.flush().is_err()
+                || self
+                    .common
+                    .history
+                    .commit(next, block.clone(), &self.common.chain)
+                    .is_err()
+            {
+                warn!("Failed to persist peer proof checkpoint");
+            }
+            if let Ok(mut pool) = self.common.mempool.try_lock() {
+                pool.consume_block(&block);
+            }
+        }
         self.last_tip_update = Instant::now();
         Ok(())
     }
@@ -801,6 +829,7 @@ mod tests {
                     time_offset: 0,
                     state: PeerStatus::Ready,
                     channel: tx,
+                    pending_blocks: Vec::new(),
                     kind: ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK),
                     banscore: 0,
                     _last_message: Instant::now(),

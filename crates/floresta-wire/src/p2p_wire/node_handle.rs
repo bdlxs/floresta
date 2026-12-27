@@ -194,6 +194,7 @@ pub struct RequestData {
 /// This struct will be used by consumers to interact with the node. You may have as many of it as
 /// you need, and you can use it to send requests to the node and get responses back.
 pub struct NodeHandle {
+    pub(crate) revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     node_sender: UnboundedSender<NodeNotification>,
 }
 
@@ -218,7 +219,14 @@ impl NodeHandle {
     }
 
     pub fn new(node_sender: UnboundedSender<NodeNotification>) -> Self {
-        Self { node_sender }
+        Self {
+            node_sender,
+            revision: Default::default(),
+        }
+    }
+
+    pub fn mining_revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Snapshot of local relay transactions, without any mining eligibility guarantee.

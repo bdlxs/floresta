@@ -32,7 +32,9 @@ where
     /// multiple handles. It also doesn't require a mutable reference to the node, or any
     /// synchronization mechanism.
     pub fn get_handle(&self) -> NodeHandle {
-        NodeHandle::new(self.common.node_tx.clone())
+        let mut handle = NodeHandle::new(self.common.node_tx.clone());
+        handle.revision = self.common.revision.clone();
+        handle
     }
 
     /// Handles getpeerinfo requests, returning a list of all connected peers and some useful
@@ -113,28 +115,53 @@ where
                     mempool
                         .list_mempool()
                         .into_iter()
-                        .take(64)
                         .filter_map(|id| mempool.get_from_mempool(id))
-                        .filter(|tx| tx.weight().to_wu() <= 60_000)
                         .cloned()
                         .collect()
                 };
                 let package = self
                     .common
                     .history
-                    .select(&self.chain, parent, pool)
+                    .select(&self.chain, parent, pool, true)
                     .unwrap_or_default();
                 let _ = responder.send(NodeResponse::MiningTransactions(package));
                 return;
             }
             UserRequest::SubmitBlock(block) => {
-                let result = super::mining::append(&self.chain, &block.0, &self.common.history);
+                let result = super::mining::append(
+                    &self.common.chain,
+                    block.0.clone(),
+                    &mut self.common.history,
+                );
                 if result.is_ok() {
-                    self.common
-                        .history
-                        .record(block.0.clone(), &self.common.chain);
-                    self.mempool.lock().await.consume_block(&block.0);
-                    self.broadcast_to_peers(NodeRequest::AnnounceBlock(block));
+                    let mut pool = self.common.mempool.lock().await;
+                    let mut candidates = std::mem::take(&mut self.common.history.disconnected);
+                    pool.consume_block(&block.0);
+                    if !candidates.is_empty() || !pool.list_mempool().is_empty() {
+                        candidates.extend(
+                            pool.list_mempool()
+                                .into_iter()
+                                .filter_map(|id| pool.get_from_mempool(id).cloned()),
+                        );
+                        let selected = self.common.history.select(
+                            &self.common.chain,
+                            block.0.block_hash(),
+                            candidates,
+                            false,
+                        );
+                        if let Some(selected) = selected {
+                            pool.clear_for_reorg();
+                            for (tx, _) in selected {
+                                let _ = pool.accept_to_mempool(tx);
+                            }
+                        }
+                    }
+                    drop(pool);
+                    for peer in self.common.peers.values_mut() {
+                        if peer.state == super::PeerStatus::Ready && peer.kind.is_long_lived() {
+                            peer.announce(block.0.clone());
+                        }
+                    }
                 }
                 let _ = responder.send(NodeResponse::Submitted(result));
                 return;
@@ -250,6 +277,9 @@ where
 
                 drop(mempool);
 
+                self.common
+                    .revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 // Announce the transaction to our peers, broadcast from mempool if requested
                 self.broadcast_to_peers(NodeRequest::BroadcastTransaction(txid));
                 let _ = responder.send(NodeResponse::TransactionBroadcastResult(Ok(txid)));

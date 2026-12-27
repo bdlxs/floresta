@@ -1,5 +1,10 @@
 # BDL MultiPool et Floresta v0.10.0
 
+## Phase 3
+
+Voir [la persistance des preuves et les essais regtest](PHASE3.md).
+Le minage natif reste verrouillé hors regtest.
+
 ## Phase 2
 
 Le [moteur natif regtest](PHASE2.md) ajoute getblocktemplate, submitblock,

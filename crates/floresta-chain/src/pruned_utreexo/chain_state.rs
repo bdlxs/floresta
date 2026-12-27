@@ -1134,6 +1134,10 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
         self.get_branch_work(header)
     }
 
+    fn mining_stump(&self, height: u32) -> Option<Stump> {
+        self.get_roots_for_block(height).ok().flatten()
+    }
+
     fn acc(&self) -> Stump {
         read_lock!(self).acc.to_owned()
     }

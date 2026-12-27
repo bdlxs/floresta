@@ -477,6 +477,11 @@ where
             }
         }
 
+        if let Some(view) = self.common.peers.get_mut(&peer) {
+            for block in &self.common.history.recent {
+                view.announce(block.clone());
+            }
+        }
         #[cfg(feature = "metrics")]
         self.update_peer_metrics();
         Ok(())

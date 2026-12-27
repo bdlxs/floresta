@@ -424,6 +424,13 @@ impl<Blockchain: RpcChain> RpcImpl<Blockchain> {
 
         let router = Router::new()
             .route("/", post(json_rpc_request).get(cannot_get))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                if network == Network::Regtest {
+                    8_001_024
+                } else {
+                    2_097_152
+                },
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 credentials,
                 auth_middleware,

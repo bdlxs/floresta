@@ -167,7 +167,7 @@ impl BlockchainInterface for MockChain {
     }
 
     fn get_params(&self) -> Params {
-        unimplemented!("not needed by the unit tests")
+        Params::new(Network::Regtest)
     }
 
     fn get_chain_params(&self) -> ChainParams {
@@ -175,7 +175,7 @@ impl BlockchainInterface for MockChain {
     }
 
     fn acc(&self) -> Stump {
-        unimplemented!("not needed by the unit tests")
+        Stump::default()
     }
 
     fn get_work(&self, _tip: BlockHash) -> Result<Work, Self::Error> {

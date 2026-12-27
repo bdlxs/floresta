@@ -1110,6 +1110,7 @@ impl FlatChainStore {
     }
 
     unsafe fn do_flush(&mut self) -> Result<(), ChainstoreError> {
+        self.accumulator_file.sync_data()?;
         self.headers.flush()?;
         self.block_index.flush()?;
         self.fork_headers.flush()?;

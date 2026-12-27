@@ -28,7 +28,6 @@ impl<C: RpcChain> RpcImpl<C> {
         }
         let options: Value = get_at(params, 0, "template_request")?;
         if options.get("mode").is_some_and(|m| m != "template")
-            || options.get("longpollid").is_some()
             || !options["rules"]
                 .as_array()
                 .is_some_and(|rules| rules.iter().any(|r| r == "segwit"))
@@ -38,7 +37,26 @@ impl<C: RpcChain> RpcImpl<C> {
             ));
         }
         let chain = &self.chain;
+        let revision = || self.node.mining_revision();
+        if let Some(id) = options.get("longpollid") {
+            static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+            let _slot = SLOTS
+                .try_acquire()
+                .map_err(|_| Error::Node("Longpoll capacity".into()))?;
+            let id = id
+                .as_str()
+                .ok_or_else(|| Error::InvalidParameterType("longpollid".into()))?;
+            let start = std::time::Instant::now();
+            while start.elapsed().as_secs() < 30 {
+                let (_, tip) = chain.get_best_block().map_err(|_| Error::Chain)?;
+                if id != format!("{tip}:{}", revision()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
         let (index, prev) = chain.get_best_block().map_err(|_| Error::Chain)?;
+        let longpollid = format!("{prev}:{}", revision());
         let height = index.checked_add(1).ok_or(Error::Chain)?;
         let header = chain.get_block_header(&prev).map_err(|_| Error::Chain)?;
         let mintime = chain
@@ -94,7 +112,7 @@ impl<C: RpcChain> RpcImpl<C> {
         );
         let commitment = Block::compute_witness_commitment(&root, &[0; 32]);
         Ok(json!({
-            "version": 0x20000000, "previousblockhash": prev, "height": height,
+            "longpollid":longpollid, "version": 0x20000000, "previousblockhash": prev, "height": height,
             "bits": header.get_bits_hex(), "target": header.get_target_hex(),
             "mintime": mintime, "curtime": now.max(u64::from(mintime)),
             "transactions": transactions, "coinbaseaux": {}, "coinbasevalue": reward,

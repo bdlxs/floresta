@@ -58,6 +58,8 @@ pub struct Mempool {
     /// also keep track of when we added the transaction to the mempool to be able to remove
     /// stale transactions.
     transactions: HashMap<ShortTxid, MempoolTransaction>,
+    // Include confirmed parents, which have no entry in transactions.
+    spent: BTreeSet<OutPoint>,
 
     /// How much memory (in bytes) does the mempool currently use.
     mempool_size: usize,
@@ -73,6 +75,12 @@ pub struct Mempool {
 }
 
 impl MempoolBase for Mempool {
+    fn clear_for_reorg(&mut self) {
+        self.transactions.clear();
+        self.spent.clear();
+        self.mempool_size = 0;
+    }
+
     /// List all transactions we've accepted to the mempool.
     ///
     /// This won't count transactions that are still in the queue.
@@ -161,6 +169,9 @@ impl MempoolBase for Mempool {
                 // Remove this transaction from the mempool, and also remove it from the depends list of all
                 // its children, since they don't depend on it anymore.
                 if let Some(removed) = self.transactions.remove(&short_txid) {
+                    for input in &removed.transaction.input {
+                        self.spent.remove(&input.previous_output);
+                    }
                     self.mempool_size -= removed.transaction.total_size();
 
                     for child in &removed.children {
@@ -232,6 +243,8 @@ impl MempoolBase for Mempool {
             tx.children.push(short_txid);
         }
 
+        self.spent
+            .extend(transaction.input.iter().map(|input| input.previous_output));
         // Insert it into our mempool
         self.transactions.insert(
             short_txid,
@@ -263,6 +276,7 @@ impl Mempool {
 
         Self {
             transactions: HashMap::new(),
+            spent: BTreeSet::new(),
             queue: Vec::new(),
             mempool_size: 0,
             max_mempool_size,
@@ -300,21 +314,7 @@ impl Mempool {
     ///
     /// This can be used to find conflicts before adding a transaction to the mempool.
     fn is_already_spent(&self, outpoint: &OutPoint) -> bool {
-        let short_txid = self.hasher.hash_one(outpoint.txid);
-        let Some(tx) = self.transactions.get(&short_txid) else {
-            return false;
-        };
-
-        tx.children.iter().any(|child| {
-            let Some(child_tx) = self.transactions.get(child) else {
-                return false;
-            };
-
-            child_tx.transaction.input.iter().any(|input| {
-                input.previous_output.txid == outpoint.txid
-                    && input.previous_output.vout == outpoint.vout
-            })
-        })
+        self.spent.contains(outpoint)
     }
 
     /// Checks if the transaction doesn't have conflicting inputs or spends the same input twice.
@@ -495,6 +495,20 @@ mod tests {
         }
 
         assert_eq!(mempool.transactions.len(), len);
+    }
+
+    #[test]
+    fn conflict_without_mempool_parent() {
+        let mut tx = build_transactions(1, false).pop().unwrap();
+        let mut pool = Mempool::new(tx.total_size() * 3);
+        pool.accept_to_mempool(tx.clone()).unwrap();
+        tx.output[0].value = bitcoin::Amount::from_sat(42);
+        assert!(matches!(
+            pool.accept_to_mempool(tx.clone()),
+            Err(MempoolError::ConflictingTransaction)
+        ));
+        pool.clear_for_reorg();
+        pool.accept_to_mempool(tx).unwrap();
     }
 
     #[test]

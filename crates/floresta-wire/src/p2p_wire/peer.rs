@@ -182,7 +182,7 @@ pub fn create_actors<R: AsyncRead + Unpin + Send>(
 
 pub struct Peer<T: AsyncWrite + Unpin + Send + Sync> {
     mempool: Arc<Mutex<dyn MempoolBase>>,
-    local_block: Option<Arc<Block>>,
+    local_blocks: std::collections::VecDeque<Arc<Block>>,
     blocks_only: bool,
     services: ServiceFlags,
     time_offset: i64,
@@ -455,7 +455,17 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             }
             NodeRequest::AnnounceBlock(block) => {
                 let header = block.0.header;
-                self.local_block = Some(block.0);
+                self.local_blocks.push_back(block.0.clone());
+                while self.local_blocks.len() > 16
+                    || self
+                        .local_blocks
+                        .iter()
+                        .map(|b| b.total_size())
+                        .sum::<usize>()
+                        > 8_000_000
+                {
+                    self.local_blocks.pop_front();
+                }
                 self.write(NetworkMessage::Headers(vec![header])).await?;
             }
             NodeRequest::BroadcastTransaction(tx) => {
@@ -746,7 +756,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
     pub async fn handle_get_data(&mut self, inv: Inventory) -> Result<()> {
         match inv {
             Inventory::Block(hash) | Inventory::WitnessBlock(hash) => {
-                if let Some(block) = self.local_block.as_ref().filter(|b| b.block_hash() == hash) {
+                if let Some(block) = self.local_blocks.iter().find(|b| b.block_hash() == hash) {
                     let mut block = (**block).clone();
                     if matches!(inv, Inventory::Block(_)) {
                         for tx in &mut block.txdata {
@@ -796,7 +806,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             current_best_block: -1,
             id,
             mempool,
-            local_block: None,
+            local_blocks: Default::default(),
             last_ping: None,
             last_message: Instant::now(),
             last_inv: Instant::now() - INV_MESSAGE_INTERVAL,
@@ -1063,7 +1073,7 @@ mod tests {
             state: State::Connected,
             kind: ConnectionKind::Manual,
             id: 0,
-            local_block: None,
+            local_blocks: Default::default(),
             mempool: Arc::new(Mutex::new(Mempool::new(1000))),
             node_tx,
             services: ServiceFlags::NONE,

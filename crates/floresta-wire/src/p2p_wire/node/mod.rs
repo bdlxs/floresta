@@ -97,7 +97,7 @@ pub enum WitnessMode {
 /// Sent from node to peers, usually to request something
 pub enum NodeRequest {
     /// Announce a fully validated local regtest block.
-    AnnounceBlock(crate::node_handle::LocalBlock),
+    AnnounceBlock(Arc<crate::node_handle::LocalBlock>),
     /// Request the full block data for one or more blocks
     GetBlock(Vec<BlockHash>, WitnessMode),
 
@@ -290,6 +290,8 @@ pub struct LocalPeerView {
 
     /// A channel used to send requests to this peer
     pub(crate) channel: UnboundedSender<NodeRequest>,
+    // Weak tickets expire when the peer task consumes its channel message.
+    pub(crate) pending_blocks: Vec<std::sync::Weak<crate::node_handle::LocalBlock>>,
 
     /// Services this peer claims to support
     pub(crate) services: ServiceFlags,
@@ -328,6 +330,22 @@ pub struct LocalPeerView {
 }
 
 impl LocalPeerView {
+    fn announce(&mut self, block: Arc<bitcoin::Block>) {
+        self.pending_blocks.retain(|b| b.strong_count() > 0);
+        let bytes = self
+            .pending_blocks
+            .iter()
+            .filter_map(|b| b.upgrade())
+            .map(|b| b.0.total_size())
+            .sum::<usize>();
+        if self.pending_blocks.len() >= 16 || bytes + block.total_size() > 8_000_000 {
+            return;
+        }
+        let ticket = Arc::new(crate::node_handle::LocalBlock(block));
+        self.pending_blocks.push(Arc::downgrade(&ticket));
+        let _ = self.channel.send(NodeRequest::AnnounceBlock(ticket));
+    }
+
     /// Whether this peer advertises any service in `services`.
     pub(crate) fn has_any_service(&self, services: &[ServiceFlags]) -> bool {
         services.iter().any(|service| self.services.has(*service))
@@ -336,7 +354,8 @@ impl LocalPeerView {
 
 pub struct NodeCommon<Chain: ChainBackend> {
     // 1. Core Blockchain and Transient Data
-    history: local_proofs::History,
+    history: local_proofs::ProofManager,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) chain: Chain,
     pub(crate) blocks: HashMap<BlockHash, InflightBlock>,
     pub(crate) mempool: Arc<tokio::sync::Mutex<dyn MempoolBase>>,
@@ -450,7 +469,8 @@ where
 
         Ok(Self {
             common: NodeCommon {
-                history: local_proofs::History::default(),
+                revision: Default::default(),
+                history: local_proofs::ProofManager::open(&config.datadir, &chain),
                 last_dns_seed_call: Instant::now(),
                 startup_time: Instant::now(),
                 // The last 1k blocks account for 50% of the EMA weight, the last 2k for 75%, etc.
