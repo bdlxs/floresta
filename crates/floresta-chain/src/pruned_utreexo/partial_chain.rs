@@ -322,6 +322,14 @@ impl UpdatableChainstate for PartialChainState {
             .process_block(block, proof, inputs, del_hashes)
     }
 
+    fn connect_block_with_coins(
+        &self,
+        _block: &bitcoin::Block,
+        _inputs: HashMap<bitcoin::OutPoint, UtxoData>,
+    ) -> Result<u32, BlockchainError> {
+        unimplemented!("partialChainState always checks proofs")
+    }
+
     fn get_root_hashes(&self) -> Vec<BitcoinNodeHash> {
         self.inner().current_acc.roots.clone()
     }

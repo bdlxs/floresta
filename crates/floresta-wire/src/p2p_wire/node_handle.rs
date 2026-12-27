@@ -59,6 +59,8 @@ pub enum UserRequest {
     MiningTransactions(BlockHash),
     /// Read the state of the local Utreexo proofs.
     ProofStatus,
+    /// The transactions ready to be mined.
+    TxPoolStatus,
     /// Submit a local regtest candidate to the node event loop.
     SubmitBlock(LocalBlock),
     /// Request the [`UtreexoNodeConfig`] of the node.
@@ -137,6 +139,7 @@ pub enum NodeResponse {
     MiningTransactions(Vec<(Transaction, u64)>),
     /// State and measured coverage of the local Utreexo proofs.
     ProofStatus(ProofStatus),
+    TxPoolStatus(Option<TxPoolStatus>),
     /// Validation and persistence result.
     Submitted(Result<(), &'static str>),
     /// The [`UtreexoNodeConfig`] of the node.
@@ -202,6 +205,24 @@ pub struct NodeHandle {
     node_sender: UnboundedSender<NodeNotification>,
 }
 
+/// State of the recent coins and of the transactions that can be mined with them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TxPoolStatus {
+    /// Whether templates can include transactions on the current tip
+    pub ready: bool,
+    pub first_block: u32,
+    pub last_block: u32,
+    pub coins: usize,
+    pub transactions: usize,
+    pub bytes: usize,
+    /// Counters since startup
+    pub accepted: u64,
+    pub replaced: u64,
+    pub unknown_coin: u64,
+    pub invalid: u64,
+    pub conflict: u64,
+}
+
 /// State of the coins we can prove ourselves, and how much of the real traffic they cover.
 ///
 /// Counters start with the process. They only include blocks connected while tracking.
@@ -242,6 +263,11 @@ pub struct ProofStatus {
 
 impl NodeHandle {
     /// State and measured coverage of the local Utreexo proofs.
+    pub async fn tx_pool_status(&self) -> Result<Option<TxPoolStatus>, RecvError> {
+        let val = self.send_request(UserRequest::TxPoolStatus).await?;
+        extract_variant!(TxPoolStatus, val);
+    }
+
     pub async fn proof_status(&self) -> Result<ProofStatus, RecvError> {
         let val = self.send_request(UserRequest::ProofStatus).await?;
         extract_variant!(ProofStatus, val);

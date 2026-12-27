@@ -13,6 +13,7 @@ use std::time::UNIX_EPOCH;
 use bitcoin::Block;
 use bitcoin::BlockHash;
 use bitcoin::Transaction;
+use bitcoin::Txid;
 use bitcoin::bip158::BlockFilter;
 use bitcoin::block::Header as BlockHeader;
 use bitcoin::consensus::deserialize;
@@ -100,6 +101,9 @@ const INV_MESSAGE_INTERVAL: Duration = Duration::from_secs(30); // 30 seconds
 /// Blocks are often found within seconds of each other. Every peer announces them at the same
 /// time, so ignoring the second one leaves us behind until yet another block is found.
 const MAX_INVS_PER_INTERVAL: u32 = 10;
+
+/// How many transactions we read from an inv message, the others are ignored.
+const MAX_TXS_PER_INV: usize = 1_000;
 
 /// How many messages/sec a peer is allowed to send.
 ///
@@ -479,6 +483,10 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                 self.write(NetworkMessage::Inv(vec![Inventory::Transaction(tx)]))
                     .await?;
             }
+            NodeRequest::GetTransactions(txids) => {
+                let inv = txids.into_iter().map(Inventory::WitnessTransaction);
+                self.write(NetworkMessage::GetData(inv.collect())).await?;
+            }
             NodeRequest::MempoolTransaction(txid) => {
                 self.write(NetworkMessage::GetData(vec![Inventory::Transaction(txid)]))
                     .await?;
@@ -546,6 +554,17 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             State::Connected => match message {
                 NetworkMessage::Inv(inv) => {
                     let mut block_inv_elements = 0;
+
+                    // Transactions have their own messages, that don't count against blocks
+                    if let Some(Inventory::Transaction(_)) = inv.first() {
+                        let txids = inv.into_iter().filter_map(|entry| match entry {
+                            Inventory::Transaction(txid) => Some(txid),
+                            _ => None,
+                        });
+                        let txids = txids.take(MAX_TXS_PER_INV).collect();
+                        self.send_to_node(PeerMessages::NewTransactions(txids), time);
+                        return Ok(());
+                    }
 
                     if self.inv_window.0.elapsed() >= INV_MESSAGE_INTERVAL {
                         self.inv_window = (Instant::now(), 0);
@@ -931,8 +950,8 @@ pub(super) mod peer_utils {
         // Inform the peer of this node's chain tip.
         let start_height = best_block as i32;
 
-        // Floresta does not implement transaction relay.
-        let relay = false;
+        // We only want transactions to mine them, and never relay those of others.
+        let relay = crate::p2p_wire::node::recent_coins::enabled();
 
         NetworkMessage::Version(VersionMessage {
             version: PROTOCOL_VERSION,
@@ -986,6 +1005,9 @@ pub enum PeerMessages {
 
     /// Remote peer doesn't know the data we asked for
     NotFound(Inventory),
+
+    /// Remote peer announced transactions
+    NewTransactions(Vec<Txid>),
 
     /// Remote peer sent us a transaction
     Transaction(Transaction),

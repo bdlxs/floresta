@@ -115,7 +115,11 @@ where
         // for extra utreexo or network peers. `maybe_open_connection` still
         // reconnects any fixed peer that has dropped.
         if self.has_fixed_peers() {
-            return self.maybe_open_connection(service_flags::UTREEXO.into());
+            let services = match self.has_all_coins() {
+                true => ServiceFlags::NETWORK,
+                false => service_flags::UTREEXO.into(),
+            };
+            return self.maybe_open_connection(services);
         }
 
         let utreexo_peers = self
@@ -124,7 +128,7 @@ where
             .map_or(0, |peers| peers.len());
 
         // We are looking for at least two utreexo peers to diversify our requests
-        let needs_utreexo = utreexo_peers < 2;
+        let needs_utreexo = utreexo_peers < 2 && !self.has_all_coins();
 
         if self.connected_peers() >= SyncNode::MAX_OUTGOING_PEERS {
             // If we need more utreexo peers, always disconnect the slowest peer
@@ -248,7 +252,7 @@ where
 
         try_and_log!(self.process_pending_blocks());
         // Tracked coins may prove the next blocks without any utreexo peer
-        let autonomous = self.common.history.autonomous(&self.common.chain);
+        let autonomous = self.has_all_coins() || self.common.history.autonomous(&self.common.chain);
         if !self.has_utreexo_peers() && !autonomous {
             return LoopControl::Continue;
         }

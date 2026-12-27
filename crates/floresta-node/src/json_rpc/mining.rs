@@ -25,10 +25,16 @@ fn template_dry_run() -> bool {
     std::env::var("FLORESTA_TEMPLATE_DRY_RUN").is_ok_and(|v| v == "1")
 }
 
+/// Whether blocks may be mined and published on mainnet. Off unless explicitly asked for.
+fn mainnet_mining() -> bool {
+    std::env::var("FLORESTA_MAINNET_MINING").is_ok_and(|v| v == "1")
+}
+
 impl<C: RpcChain> RpcImpl<C> {
     pub(super) async fn block_template(&self, params: &Value) -> Result<Value, Error> {
-        let dry_run = self.network == Network::Bitcoin && template_dry_run();
-        if self.network != Network::Regtest && !dry_run {
+        let mainnet = self.network == Network::Bitcoin;
+        let dry_run = mainnet && !mainnet_mining() && template_dry_run();
+        if self.network != Network::Regtest && !dry_run && !(mainnet && mainnet_mining()) {
             return Err(Error::MethodNotFound);
         }
         let options: Value = get_at(params, 0, "template_request")?;
@@ -157,8 +163,25 @@ impl<C: RpcChain> RpcImpl<C> {
         }))
     }
 
+    /// The transactions that templates choose from.
+    pub(super) async fn tx_pool_status(&self) -> Result<Value, Error> {
+        let status = self.node.tx_pool_status().await;
+        let Some(s) = status.map_err(|e| Error::Node(e.to_string()))? else {
+            return Ok(json!({"enabled": false}));
+        };
+        Ok(json!({
+            "enabled": true, "ready": s.ready,
+            "first_block": s.first_block, "last_block": s.last_block, "coins": s.coins,
+            "transactions": s.transactions, "bytes": s.bytes,
+            "accepted": s.accepted, "replaced": s.replaced,
+            "unknown_coin": s.unknown_coin, "invalid": s.invalid, "conflict": s.conflict,
+        }))
+    }
+
     pub(super) async fn submit_block(&self, params: &Value) -> Result<Value, Error> {
-        if self.network != Network::Regtest {
+        if self.network != Network::Regtest
+            && !(self.network == Network::Bitcoin && mainnet_mining())
+        {
             return Err(Error::MethodNotFound);
         }
         let hex: String = get_at(params, 0, "hexdata")?;

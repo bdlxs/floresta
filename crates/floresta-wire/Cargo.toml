@@ -22,6 +22,7 @@ bitcoin = { workspace = true, features = ["serde"] }
 dns-lookup = { workspace = true }
 hintsfile = "0.2.1"
 rand = { workspace = true }
+redb = { version = "=5.0.1" }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustreexo = { workspace = true }
 serde = { workspace = true }
@@ -41,6 +42,8 @@ floresta-domain = { workspace = true, features = ["mempool"] }
 floresta-metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Transactions can't be mined, nor tested, without script verification
+floresta-chain = { workspace = true, features = ["bitcoinkernel"] }
 tempfile = { workspace = true }
 zstd = { workspace = true }
 derive_more = { version = "=2.1.1", features = ["constructor"] }

@@ -534,8 +534,17 @@ where
         {
             request
                 .2
-                .send(NodeResponse::MempoolTransaction(Some(tx)))
+                .send(NodeResponse::MempoolTransaction(Some(tx.clone())))
                 .map_err(|_| WireError::ResponseSendError)?;
+        }
+
+        let common = &mut self.common;
+        let asked = common.tx_pool.received(&txid);
+        if let Some(coins) = common.recent.as_ref().filter(|_| asked) {
+            // Our window may be shorter than the one of our peers, so never punish them
+            if let Err(reason) = common.tx_pool.accept(&common.chain, coins, tx) {
+                debug!("transaction {txid} can't be mined: {reason:?}");
+            }
         }
 
         Ok(())
@@ -564,6 +573,19 @@ where
                 self.handle_notfound_msg(inv)?;
                 Ok(None)
             }
+            PeerMessages::NewTransactions(txids) => {
+                let common = &mut self.common;
+                let ready = (common.recent.as_ref()).is_some_and(|r| r.matches(&common.chain));
+                let wanted = match ready {
+                    true => common.tx_pool.request(txids),
+                    false => vec![],
+                };
+                if !wanted.is_empty() {
+                    self.send_to_peer(peer, NodeRequest::GetTransactions(wanted))?;
+                }
+                Ok(None)
+            }
+
             PeerMessages::Transaction(tx) => {
                 self.handle_tx_msg(tx)?;
                 Ok(None)

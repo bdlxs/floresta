@@ -115,7 +115,37 @@ where
                 return;
             }
 
+            UserRequest::TxPoolStatus => {
+                let common = &self.common;
+                let status = common.recent.as_ref().map(|recent| {
+                    let (first, coins) = recent.stats();
+                    let pool = &common.tx_pool;
+                    crate::p2p_wire::node_handle::TxPoolStatus {
+                        ready: recent.matches(&common.chain),
+                        first_block: first,
+                        last_block: recent.tip().map_or(0, |tip| tip.0),
+                        coins,
+                        transactions: pool.len(),
+                        bytes: pool.bytes(),
+                        accepted: pool.counters.accepted,
+                        replaced: pool.counters.replaced,
+                        unknown_coin: pool.counters.unknown_coin,
+                        invalid: pool.counters.invalid,
+                        conflict: pool.counters.conflict,
+                    }
+                });
+                let _ = responder.send(NodeResponse::TxPoolStatus(status));
+                return;
+            }
+
             UserRequest::MiningTransactions(parent) => {
+                if let Some(recent) = &self.common.recent {
+                    let common = &self.common;
+                    let picked = common.tx_pool.select(&common.chain, recent, parent);
+                    let _ = responder
+                        .send(NodeResponse::MiningTransactions(picked.unwrap_or_default()));
+                    return;
+                }
                 let pool = {
                     let mempool = self.mempool.lock().await;
                     mempool
@@ -131,6 +161,11 @@ where
                     .select(&self.chain, parent, pool, true)
                     .unwrap_or_default();
                 let _ = responder.send(NodeResponse::MiningTransactions(package));
+                return;
+            }
+            UserRequest::SubmitBlock(block) if self.common.recent.is_some() => {
+                let result = self.publish_block(block.0.clone());
+                let _ = responder.send(NodeResponse::Submitted(result));
                 return;
             }
             UserRequest::SubmitBlock(block) => {
@@ -273,6 +308,12 @@ where
 
             UserRequest::SendTransaction(transaction) => {
                 let txid = transaction.compute_txid();
+                {
+                    let common = &mut self.common;
+                    if let Some(coins) = &common.recent {
+                        let _ = (common.tx_pool).accept(&common.chain, coins, transaction.clone());
+                    }
+                }
                 let mut mempool = self.mempool.lock().await;
 
                 if let Err(e) = mempool.accept_to_mempool(transaction) {

@@ -904,7 +904,10 @@ impl Florestad {
             Network::Regtest => Some(262_144),
             // About three times the current height of these networks.
             Network::Signet | Network::Testnet4 => Some(1_048_576),
-            Network::Bitcoin | Network::Testnet => None,
+            // Lasts until about 2048. The default maps 2 GiB, which takes seconds to checksum
+            // on a small machine, with the chain locked right after each block.
+            Network::Bitcoin => Some(2_097_152),
+            Network::Testnet => None,
         };
         chain_store_config.headers_file_size = headers;
         chain_store_config.block_index_size = headers.map(|n| 2 * n);

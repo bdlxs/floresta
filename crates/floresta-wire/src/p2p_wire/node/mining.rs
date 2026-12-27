@@ -4,31 +4,65 @@
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use super::NodeCommon;
+use super::NodeContext;
+use super::PeerStatus;
+use super::UtreexoNode;
 use super::local_proofs::ProofManager;
 use super::local_proofs::Retention;
 use super::local_proofs::Snapshot;
 use super::local_proofs::Spend;
+use super::recent_coins::RecentCoins;
+use super::tx_pool::TxPool;
+use crate::p2p_wire::error::WireError;
+use crate::p2p_wire::node::PeerId;
 use bitcoin::Block;
+use bitcoin::CompactTarget;
 use bitcoin::Network;
 use bitcoin::script::Builder;
 use floresta_chain::ChainBackend;
 use floresta_chain::pruned_utreexo::consensus::Consensus;
 use floresta_chain::pruned_utreexo::consensus::LockTimeCutoff;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-fn check(
-    chain: &impl ChainBackend,
-    state: &Snapshot,
-    block: &Block,
-    mtp: u32,
-    keep: &Retention,
-    context: &[(u32, bitcoin::BlockHash, u32)],
-) -> Result<(Snapshot, Spend), &'static str> {
-    let params = chain.get_chain_params();
-    let height = state.height.checked_add(1).ok_or("height-overflow")?;
-    if block.header.prev_blockhash != state.tip {
-        return Err("bad-prevblk");
+impl<Chain: ChainBackend> NodeCommon<Chain> {
+    /// Updates the recent coins and the transactions to mine after connecting `block`.
+    pub(super) fn follow_recent(&mut self, block: &Block) {
+        let Some(recent) = &mut self.recent else {
+            return;
+        };
+        let (Ok(height), Ok((best, _))) = (
+            self.chain.get_validation_index(),
+            self.chain.get_best_block(),
+        ) else {
+            return;
+        };
+        if recent.base_tip().is_none() && best.saturating_sub(height) >= recent.window() {
+            return;
+        }
+        let extends = (recent.tip()).is_some_and(|tip| tip.1 == block.header.prev_blockhash);
+        let disconnected = match extends {
+            true => vec![],
+            false => recent.disconnected(&self.chain),
+        };
+        recent.connect(&self.chain, block, height);
+        if extends {
+            self.tx_pool.connect(block);
+        } else {
+            self.tx_pool.replay(&self.chain, recent, disconnected);
+        }
     }
+}
+
+/// The header and coinbase rules that don't depend on the coins spent.
+fn check_form(
+    block: &Block,
+    height: u32,
+    mtp: u32,
+    bits: CompactTarget,
+) -> Result<(), &'static str> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "clock")?
@@ -42,13 +76,12 @@ fn check(
     if block.header.version.to_consensus() < 4 {
         return Err("bad-version");
     }
-    let target = params.params.max_attainable_target.to_compact_lossy();
-    if block.header.bits != target {
+    if block.header.bits != bits {
         return Err("bad-diffbits");
     }
     block
         .header
-        .validate_pow(target.into())
+        .validate_pow(bits.into())
         .map_err(|_| "high-hash")?;
     let cb = block.txdata.first().ok_or("bad-cb-missing")?;
     if !cb.is_coinbase() || cb.output.is_empty() {
@@ -71,6 +104,126 @@ fn check(
     {
         return Err("bad-cb-height");
     }
+    Ok(())
+}
+
+/// Checks a block mined from one of our templates, before it is published.
+///
+/// Its transactions were verified when they entered the pool, so publishing doesn't have to
+/// wait for their scripts. Any other transaction goes through a full verification.
+fn check_mined(
+    chain: &impl ChainBackend,
+    recent: &RecentCoins,
+    pool: &TxPool,
+    block: &Block,
+) -> Result<(), &'static str> {
+    let (tip_height, tip) = chain.get_best_block().map_err(|_| "chain-read")?;
+    if !recent.matches(chain) || recent.tip() != Some((tip_height, tip)) {
+        return Err("no-validated-tip");
+    }
+    if block.block_hash() == tip {
+        return Err("duplicate");
+    }
+    if block.header.prev_blockhash != tip {
+        return Err("stale-prevblk");
+    }
+    let height = tip_height + 1;
+    let mtp = (chain.get_mtp_by_height(tip_height)).map_err(|_| "chain-read")?;
+    let target = (chain.get_next_target(block.header.time)).map_err(|_| "chain-read")?;
+    check_form(block, height, mtp, target.to_compact_lossy())?;
+    let consensus = Consensus {
+        parameters: chain.get_chain_params(),
+    };
+    let txids = (consensus.check_block(block, height)).map_err(|_| "bad-block-structure")?;
+
+    let mut coins = HashMap::new();
+    let mut created = HashSet::new();
+    let mut verified = true;
+    for (tx, txid) in block.txdata.iter().zip(&txids).skip(1) {
+        let known = pool.verified(tx);
+        verified &= known.is_some();
+        for (n, input) in tx.input.iter().enumerate() {
+            let p = input.previous_output;
+            if created.contains(&p.txid) {
+                continue;
+            }
+            let coin = match known {
+                Some(spent) => spent[n].clone(),
+                None => recent.get(chain, &p).ok_or("unknown-input")?,
+            };
+            if coins.insert(p, coin).is_some() {
+                return Err("bad-block-transactions");
+            }
+        }
+        created.insert(*txid);
+    }
+    let flags = consensus
+        .parameters
+        .mining_script_flags(height, block.block_hash())
+        .ok_or("script-validation-unavailable")?;
+    Consensus::verify_block_transactions(
+        height,
+        LockTimeCutoff::Mtp(mtp),
+        coins,
+        &block.txdata,
+        consensus.get_subsidy(height),
+        !verified,
+        flags,
+    )
+    .map_err(|_| "bad-block-transactions")
+}
+
+impl<T, Chain> UtreexoNode<Chain, T>
+where
+    T: 'static + Default + NodeContext,
+    Chain: ChainBackend + 'static,
+    WireError: From<Chain::Error>,
+{
+    /// Publishes a block mined from one of our templates, then connects it like any other.
+    ///
+    /// The network comes first: our own chain has to wait for a Utreexo proof.
+    pub(super) fn publish_block(&mut self, block: Arc<Block>) -> Result<(), &'static str> {
+        let common = &mut self.common;
+        let recent = common.recent.as_ref().ok_or("mining-disabled")?;
+        check_mined(&common.chain, recent, &common.tx_pool, &block)?;
+
+        let mut announced = 0;
+        for peer in common.peers.values_mut() {
+            if peer.state == PeerStatus::Ready && peer.kind.is_long_lived() {
+                peer.announce(block.clone());
+                announced += 1;
+            }
+        }
+        let hash = block.block_hash();
+        tracing::info!("Mined block {hash} announced to {announced} peers");
+
+        (self.chain.accept_header(block.header)).map_err(|_| "header-rejected")?;
+        // The maintenance loop connects the block, and asks again for the proof if needed
+        if let Err(e) = self.request_block_proof((*block).clone(), PeerId::MAX) {
+            tracing::warn!("No proof requested yet for our block {hash}: {e:?}");
+        }
+        match announced {
+            0 => Err("no-peers"),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn check(
+    chain: &impl ChainBackend,
+    state: &Snapshot,
+    block: &Block,
+    mtp: u32,
+    keep: &Retention,
+    context: &[(u32, bitcoin::BlockHash, u32)],
+) -> Result<(Snapshot, Spend), &'static str> {
+    let params = chain.get_chain_params();
+    let height = state.height.checked_add(1).ok_or("height-overflow")?;
+    if block.header.prev_blockhash != state.tip {
+        return Err("bad-prevblk");
+    }
+    let bits = params.params.max_attainable_target.to_compact_lossy();
+    check_form(block, height, mtp, bits)?;
     let consensus = Consensus { parameters: params };
     consensus
         .check_block(block, height)

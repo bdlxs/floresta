@@ -332,7 +332,7 @@ where
                 .local_spend(&common.chain, &inflight.block)
                 .is_some()
         });
-        if txdata_len != 1 && !provable {
+        if txdata_len != 1 && !provable && !self.has_all_coins() {
             let utreexo_peer = self.send_to_fast_peer(
                 NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
                 service_flags::UTREEXO.into(),
@@ -370,7 +370,7 @@ where
             .inflight
             .get(&request)
             .is_some_and(|(asked, _)| *asked != peer);
-        if !needs_proof || !has_proofs || asked_another {
+        if !needs_proof || !has_proofs || asked_another || self.has_all_coins() {
             return Ok(());
         }
 
@@ -423,7 +423,7 @@ where
     /// while we didn't have more utreexo peers to redo the request.
     pub(crate) fn ask_for_missed_proofs(&mut self) -> Result<(), WireError> {
         // If we have no peers, we can't ask for proofs
-        if !self.has_utreexo_peers() {
+        if self.has_all_coins() || !self.has_utreexo_peers() {
             return Ok(());
         }
 
@@ -486,6 +486,13 @@ where
                 // If we don't have the next block, we can't process it
                 return Ok(());
             };
+
+            if self.has_all_coins() {
+                if !self.process_block_with_coins(next_block, next_block_hash)? {
+                    return Ok(());
+                }
+                continue;
+            }
 
             // Without a peer proof, the block must be provable from our tracked coins
             let local = match block.aux_data {
@@ -563,6 +570,7 @@ where
             }
         };
 
+        self.stage_recent(&block, block_height);
         let staged = self.stage_checkpoint(&block, &proof, &del_hashes);
         if let Err(err) = self.chain.connect_block(&block, proof, inputs, del_hashes) {
             return self.handle_process_block_error(
@@ -587,6 +595,8 @@ where
         peer: PeerId,
         spend: Spend,
     ) -> Result<(), WireError> {
+        let height = self.chain.get_validation_index()? + 1;
+        self.stage_recent(&block, height);
         let staged = self.stage_checkpoint(&block, &spend.proof, &spend.hashes);
         if let Err(err) = self
             .chain
@@ -603,6 +613,59 @@ where
 
         self.finish_block(block, staged, true);
         Ok(())
+    }
+
+    /// Whether we keep every unspent coin, and don't need Utreexo proofs.
+    pub(crate) fn has_all_coins(&self) -> bool {
+        let recent = self.common.recent.as_ref();
+        recent.is_some_and(|recent| recent.base_tip().is_some())
+    }
+
+    /// Connects the next block with our own coins. Returns whether it is done.
+    fn process_block_with_coins(
+        &mut self,
+        height: u32,
+        hash: BlockHash,
+    ) -> Result<bool, WireError> {
+        let start = Instant::now();
+        let common = &mut self.common;
+        let (Some(recent), Some(pending)) = (&mut common.recent, common.blocks.get(&hash)) else {
+            return Ok(false);
+        };
+        if recent.refused == Some(hash) {
+            return Ok(false);
+        }
+        if !recent.matches(&common.chain) {
+            // The first start, or a reorg. The pool was verified against the coins of the old tip
+            let disconnected = recent.disconnected(&common.chain);
+            if !recent.prepare(&common.chain) {
+                return Ok(false);
+            }
+            common.tx_pool.replay(&common.chain, recent, disconnected);
+        }
+        let (block, peer) = (pending.block.clone(), pending.peer);
+        let inputs = match recent.inputs(&common.chain, &block) {
+            Ok(inputs) => inputs,
+            Err(missing) => {
+                recent.refused = Some(hash);
+                // Either the block or our coins are wrong. Rejecting a valid block would split us
+                // from the network, so stay where we are: without a tip there is no template
+                error!(
+                    "Block {height} {hash} spends {missing}, which we don't have. Stopping here"
+                );
+                return Ok(false);
+            }
+        };
+        self.stage_recent(&block, height);
+        let common = &mut self.common;
+        common.blocks.remove(&hash);
+        if let Err(e) = common.chain.connect_block_with_coins(&block, inputs) {
+            self.handle_block_error(e, block, peer, None, true)?;
+            return Ok(false);
+        }
+        self.finish_block(block, None, false);
+        self.block_sync_avg.add(start.elapsed().as_secs_f64());
+        Ok(true)
     }
 
     /// Computes and journals the tracked coins that follow this block, before connecting it.
@@ -628,6 +691,19 @@ where
             .filter(|next| manager.stage(next, block).is_ok())
     }
 
+    /// Saves a block of the recent coins window, before connecting it.
+    fn stage_recent(&self, block: &Block, height: u32) {
+        let Some(recent) = &self.common.recent else {
+            return;
+        };
+        let best = self.chain.get_best_block().map_or(0, |(best, _)| best);
+        if recent.base_tip().is_some() || best.saturating_sub(height) < recent.window() {
+            if let Err(e) = recent.stage(block, height) {
+                error!("Can't save the recent block {height}: {e}");
+            }
+        }
+    }
+
     /// Publishes the staged checkpoint once the chain has accepted its block.
     fn finish_block(&mut self, block: Arc<Block>, staged: Option<Snapshot>, local: bool) {
         let common = &mut self.common;
@@ -636,6 +712,7 @@ where
                 pool.consume_block(&block);
             }
         }
+        common.follow_recent(&block);
         if let Some(next) = staged {
             // Regtest pairs every checkpoint with a chain flush. Elsewhere the chain flushes on
             // its own once synced, and older checkpoints cover a chain that restarts behind.

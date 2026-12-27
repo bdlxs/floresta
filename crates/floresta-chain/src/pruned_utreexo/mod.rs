@@ -228,6 +228,16 @@ pub trait UpdatableChainstate {
         del_hashes: Vec<sha256::Hash>,
     ) -> Result<u32, BlockchainError>;
 
+    /// Like [`Self::connect_block`], for a node that keeps every unspent coin.
+    ///
+    /// The caller guarantees that `inputs` are the coins this block spends, and that they are
+    /// unspent. The accumulator is left as is, so this chain can't check Utreexo proofs anymore.
+    fn connect_block_with_coins(
+        &self,
+        block: &Block,
+        inputs: HashMap<OutPoint, UtxoData>,
+    ) -> Result<u32, BlockchainError>;
+
     fn switch_chain(&self, new_tip: BlockHash) -> Result<(), BlockchainError>;
     /// Accepts a new header to our chain. This method is called before connect_block, and
     /// makes some basic checks on a header and saves it on disk. We only accept a block as
@@ -303,6 +313,14 @@ impl<T: UpdatableChainstate> UpdatableChainstate for Arc<T> {
         del_hashes: Vec<sha256::Hash>,
     ) -> Result<u32, BlockchainError> {
         T::connect_block(self, block, proof, inputs, del_hashes)
+    }
+
+    fn connect_block_with_coins(
+        &self,
+        block: &Block,
+        inputs: HashMap<OutPoint, UtxoData>,
+    ) -> Result<u32, BlockchainError> {
+        T::connect_block_with_coins(self, block, inputs)
     }
 
     fn accept_header(&self, header: BlockHeader) -> Result<(), BlockchainError> {

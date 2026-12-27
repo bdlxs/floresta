@@ -28,7 +28,7 @@ use rustreexo::stump::Stump;
 
 mod coverage;
 mod journal;
-mod selection;
+pub(super) mod selection;
 #[cfg(test)]
 mod tests;
 use journal::Journal;

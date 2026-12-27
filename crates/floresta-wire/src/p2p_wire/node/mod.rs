@@ -10,9 +10,11 @@ mod conn;
 mod local_proofs;
 mod mining;
 mod peer_man;
+pub(crate) mod recent_coins;
 pub mod running_ctx;
 pub mod swift_sync_ctx;
 pub mod sync_ctx;
+mod tx_pool;
 mod user_req;
 
 use core::fmt::Debug;
@@ -32,6 +34,7 @@ use bitcoin::p2p::address::AddrV2Message;
 #[cfg(test)]
 pub(crate) use blocks::BlockStructureCheckOutcome;
 pub(crate) use blocks::InflightBlock;
+use floresta_chain::AssumeUtreexoValue;
 use floresta_chain::BlockchainError;
 use floresta_chain::ChainBackend;
 use floresta_chain::pruned_utreexo::consensus::SwiftSyncDelta;
@@ -96,6 +99,8 @@ pub enum WitnessMode {
 #[derive(Debug, Clone, PartialEq, Hash)]
 /// Sent from node to peers, usually to request something
 pub enum NodeRequest {
+    /// Request transactions to mine them.
+    GetTransactions(Vec<Txid>),
     /// Announce a fully validated local regtest block.
     AnnounceBlock(Arc<crate::node_handle::LocalBlock>),
     /// Request the full block data for one or more blocks
@@ -355,6 +360,9 @@ impl LocalPeerView {
 pub struct NodeCommon<Chain: ChainBackend> {
     // 1. Core Blockchain and Transient Data
     history: local_proofs::ProofManager,
+    /// Only set when transactions are relayed to be mined.
+    recent: Option<recent_coins::RecentCoins>,
+    tx_pool: tx_pool::TxPool,
     revision: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) chain: Chain,
     pub(crate) blocks: HashMap<BlockHash, InflightBlock>,
@@ -467,10 +475,25 @@ where
             }
         }
 
+        let recent = recent_coins::RecentCoins::open(&config.datadir, config.network, &chain)
+            .map_err(WireError::Io)?;
+        let mut config = config;
+        if let Some((height, block_hash)) = recent.as_ref().and_then(|coins| coins.base_tip()) {
+            // Validation starts where our coins are, and never needs the accumulator
+            config.assume_utreexo = Some(AssumeUtreexoValue {
+                height,
+                block_hash,
+                roots: Vec::new(),
+                leaves: 0,
+            });
+        }
+
         Ok(Self {
             common: NodeCommon {
                 revision: Default::default(),
                 history: local_proofs::ProofManager::open(&config.datadir, &chain),
+                recent,
+                tx_pool: Default::default(),
                 last_dns_seed_call: Instant::now(),
                 startup_time: Instant::now(),
                 // The last 1k blocks account for 50% of the EMA weight, the last 2k for 75%, etc.

@@ -39,6 +39,9 @@ use rustreexo::stump::Stump;
 
 #[derive(Default)]
 struct MockChainState {
+    /// Block hashes by height. The others are null.
+    hashes: Vec<BlockHash>,
+
     /// What [`MockChain::get_validation_index`] reports.
     validation_index: u32,
 
@@ -61,6 +64,13 @@ impl MockChain {
         chain
     }
 
+    /// Replaces the validated chain by these blocks, from the genesis.
+    pub fn set_hashes(&self, hashes: Vec<BlockHash>) {
+        let mut state = self.state.lock().unwrap();
+        state.validation_index = hashes.len() as u32 - 1;
+        state.hashes = hashes;
+    }
+
     /// Returns every block hash passed to [`UpdatableChainstate::invalidate_block`],
     /// in call order.
     pub fn invalidated_blocks(&self) -> Vec<BlockHash> {
@@ -71,8 +81,10 @@ impl MockChain {
 impl BlockchainInterface for MockChain {
     type Error = BlockchainError;
 
-    fn get_block_hash(&self, _height: u32) -> Result<BlockHash, Self::Error> {
-        Ok(BlockHash::all_zeros())
+    fn get_block_hash(&self, height: u32) -> Result<BlockHash, Self::Error> {
+        let state = self.state.lock().unwrap();
+        let hash = state.hashes.get(height as usize).copied();
+        Ok(hash.unwrap_or(BlockHash::all_zeros()))
     }
 
     fn get_tx(&self, _txid: &Txid) -> Result<Option<Transaction>, Self::Error> {
@@ -202,6 +214,14 @@ impl UpdatableChainstate for MockChain {
         _proof: Proof,
         _inputs: HashMap<OutPoint, UtxoData>,
         _del_hashes: Vec<sha256::Hash>,
+    ) -> Result<u32, BlockchainError> {
+        unimplemented!("not needed by the unit tests")
+    }
+
+    fn connect_block_with_coins(
+        &self,
+        _block: &Block,
+        _inputs: HashMap<OutPoint, UtxoData>,
     ) -> Result<u32, BlockchainError> {
         unimplemented!("not needed by the unit tests")
     }

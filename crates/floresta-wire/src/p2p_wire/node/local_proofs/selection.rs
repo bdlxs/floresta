@@ -14,11 +14,11 @@ use floresta_chain::pruned_utreexo::consensus::LockTimeCutoff;
 
 use super::ProofManager;
 
-struct Entry {
-    fee: u64,
-    weight: u64,
-    sigops: usize,
-    parents: Vec<Txid>,
+pub(in crate::p2p_wire::node) struct Entry {
+    pub fee: u64,
+    pub weight: u64,
+    pub sigops: usize,
+    pub parents: Vec<Txid>,
 }
 
 // Iterative postorder keeps parent-first ordering without recursive calls.
@@ -45,6 +45,50 @@ fn package(
         stack.extend(entries.get(&id)?.parents.iter().map(|p| (*p, false)));
     }
     Some(order)
+}
+
+/// Picks the packages that pay the most per weight unit, parents first.
+///
+/// `accept` has a last say on each package. Without `limited`, a block limit doesn't apply.
+pub(in crate::p2p_wire::node) fn fill_block(
+    entries: &HashMap<Txid, Entry>,
+    limited: bool,
+    mut accept: impl FnMut(&[Txid]) -> bool,
+) -> Vec<Txid> {
+    let mut included = HashSet::new();
+    let mut ranked = Vec::new();
+    for &id in entries.keys() {
+        if let Some(ids) = package(id, entries, &included) {
+            let fee = ids.iter().map(|i| u128::from(entries[i].fee)).sum::<u128>();
+            let weight = (ids.iter())
+                .map(|i| u128::from(entries[i].weight))
+                .sum::<u128>();
+            ranked.push((fee * 1_000_000 / weight, id));
+        }
+    }
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    let mut result = vec![];
+    // Reserve headroom for BDL's payout, witness and AuxPoW coinbase.
+    let mut weight = 4000;
+    let mut cost = 4000;
+    for (_, id) in ranked {
+        let Some(ids) = package(id, entries, &included) else {
+            continue;
+        };
+        let w = ids.iter().map(|i| entries[i].weight).sum::<u64>();
+        let c = ids.iter().map(|i| entries[i].sigops).sum::<usize>();
+        if limited && (weight + w > bitcoin::Weight::MAX_BLOCK.to_wu() || cost + c > 80_000) {
+            continue;
+        }
+        if !accept(&ids) {
+            continue;
+        }
+        weight += w;
+        cost += c;
+        included.extend(&ids);
+        result.extend(ids);
+    }
+    result
 }
 
 impl ProofManager {
@@ -124,51 +168,19 @@ impl ProofManager {
                 },
             );
         }
-        let mut included = HashSet::new();
-        let mut ranked = Vec::new();
-        for &id in entries.keys() {
-            if let Some(ids) = package(id, &entries, &included) {
-                let fee = ids.iter().map(|i| u128::from(entries[i].fee)).sum::<u128>();
-                let weight = ids
-                    .iter()
-                    .map(|i| u128::from(entries[i].weight))
-                    .sum::<u128>();
-                ranked.push((fee * 1_000_000 / weight, id));
-            }
-        }
-        ranked.sort_unstable_by(|a, b| b.cmp(a));
         let mut spent = HashSet::new();
-        let mut result = vec![];
-        // Reserve headroom for BDL's payout, witness and AuxPoW coinbase.
-        let mut weight = 4000;
-        let mut cost = 4000;
-        for (_, id) in ranked {
-            let Some(ids) = package(id, &entries, &included) else {
-                continue;
-            };
-            let w = ids.iter().map(|i| entries[i].weight).sum::<u64>();
-            let c = ids.iter().map(|i| entries[i].sigops).sum::<usize>();
-            if for_template
-                && (weight + w > bitcoin::Weight::MAX_BLOCK.to_wu() || cost + c > 80_000)
-            {
-                continue;
-            }
+        let picked = fill_block(&entries, for_template, |ids| {
             let mut used = HashSet::new();
-            if ids
-                .iter()
-                .flat_map(|i| &pool[i].input)
-                .any(|i| spent.contains(&i.previous_output) || !used.insert(i.previous_output))
-            {
-                continue;
+            let free = (ids.iter().flat_map(|i| &pool[i].input))
+                .all(|i| !spent.contains(&i.previous_output) && used.insert(i.previous_output));
+            if free {
+                spent.extend(used);
             }
-            spent.extend(used);
-            weight += w;
-            cost += c;
-            for i in ids {
-                included.insert(i);
-                result.push((pool[&i].clone(), entries[&i].fee));
-            }
-        }
+            free
+        });
+        let result: Vec<_> = (picked.into_iter())
+            .map(|i| (pool[&i].clone(), entries[&i].fee))
+            .collect();
         let txs: Vec<_> = result.iter().map(|(tx, _)| tx.clone()).collect();
         state.spend(chain, &txs, &[])?;
         Some(result)

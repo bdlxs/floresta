@@ -1116,6 +1116,93 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         )?;
         Ok(())
     }
+
+    /// The height at which this block can be connected, if it is the next one to validate.
+    fn next_height(&self, block: &Block) -> Result<u32, BlockchainError> {
+        let header = self.get_disk_block_header(&block.block_hash())?;
+        Ok(match header {
+            DiskBlockHeader::FullyValid(_, height) => {
+                let validation_index = self.get_validation_index()?;
+
+                // If this block is not our validation index, but the caller is trying to connect
+                // it, this is a logical error, and we will have spurious errors, specially with
+                // invalid proof. They don't mean the block is invalid, just that we are using the
+                // wrong accumulator, since we are not processing the right block.
+                if height != validation_index {
+                    Err(BlockValidationErrors::BlockDoesntExtendTip)?;
+                }
+
+                // If this block is our validation index, but it's fully valid, this clearly means
+                // there was some corruption of our state. If we don't process this block, we will
+                // be stuck forever.
+                //
+                // Note: You may think "just kick the validation index one block further and we are
+                // good". But this is not the case, because we still need to update our
+                // accumulator. Otherwise, the next block will always have an invalid proof
+                // (because the accumulator is not updated).
+                height
+            },
+
+            // Our called tried to connect_block on a block that is not the next one in our chain
+            DiskBlockHeader::Orphan(_)
+            | DiskBlockHeader::AssumedValid(_, _) // this will be validated by a partial chain
+            | DiskBlockHeader::InFork(_, _)
+            | DiskBlockHeader::InvalidChain(_) => return Err(BlockValidationErrors::BlockExtendsAnOrphanChain)?,
+
+            DiskBlockHeader::HeadersOnly(_, height) => {
+                let validation_index = self.get_validation_index()?;
+
+                // In case of a `HeadersOnly` block, we need to check if the height is
+                // the next one after the validation index. If not, we would be trying to
+                // connect a block where our accumulator isn't the right one. So the proof will
+                // always be invalid.
+                if height != validation_index + 1 {
+                    Err(BlockValidationErrors::BlockDoesntExtendTip)?;
+                }
+
+                height
+            }
+        })
+    }
+
+    /// Validates a block and makes it our tip, with `acc` as the accumulator that follows it.
+    fn connect_validated(
+        &self,
+        block: &Block,
+        height: u32,
+        inputs: HashMap<OutPoint, UtxoData>,
+        acc: Stump,
+    ) -> Result<u32, BlockchainError> {
+        // Clone inputs only if a subscriber wants spent utxos
+        let inputs_for_notifications = self
+            .inner
+            .read()
+            .subscribers
+            .iter()
+            .any(|subscriber| subscriber.wants_spent_utxos())
+            .then(|| inputs.clone());
+
+        self.validate_block_no_acc(block, height, inputs)?;
+
+        self.update_view(height, &block.header, acc)?;
+
+        info!(
+            "New tip! hash={} height={height} tx_count={}",
+            block.block_hash(),
+            block.txdata.len()
+        );
+
+        #[cfg(feature = "metrics")]
+        metrics::get_metrics().block_height.set(height.into());
+
+        if !self.is_in_ibd() || height % 100_000 == 0 {
+            self.flush()?;
+        }
+
+        // Notify others we have a new block
+        self.notify(block, height, inputs_for_notifications.as_ref());
+        Ok(height)
+    }
 }
 
 impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedState> {
@@ -1463,81 +1550,18 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
         inputs: HashMap<OutPoint, UtxoData>,
         del_hashes: Vec<sha256::Hash>,
     ) -> Result<u32, BlockchainError> {
-        let header = self.get_disk_block_header(&block.block_hash())?;
-        let height = match header {
-            DiskBlockHeader::FullyValid(_, height) => {
-                let validation_index = self.get_validation_index()?;
-
-                // If this block is not our validation index, but the caller is trying to connect
-                // it, this is a logical error, and we will have spurious errors, specially with
-                // invalid proof. They don't mean the block is invalid, just that we are using the
-                // wrong accumulator, since we are not processing the right block.
-                if height != validation_index {
-                    Err(BlockValidationErrors::BlockDoesntExtendTip)?;
-                }
-
-                // If this block is our validation index, but it's fully valid, this clearly means
-                // there was some corruption of our state. If we don't process this block, we will
-                // be stuck forever.
-                //
-                // Note: You may think "just kick the validation index one block further and we are
-                // good". But this is not the case, because we still need to update our
-                // accumulator. Otherwise, the next block will always have an invalid proof
-                // (because the accumulator is not updated).
-                height
-            },
-
-            // Our called tried to connect_block on a block that is not the next one in our chain
-            DiskBlockHeader::Orphan(_)
-            | DiskBlockHeader::AssumedValid(_, _) // this will be validated by a partial chain
-            | DiskBlockHeader::InFork(_, _)
-            | DiskBlockHeader::InvalidChain(_) => return Err(BlockValidationErrors::BlockExtendsAnOrphanChain)?,
-
-            DiskBlockHeader::HeadersOnly(_, height) => {
-                let validation_index = self.get_validation_index()?;
-
-                // In case of a `HeadersOnly` block, we need to check if the height is
-                // the next one after the validation index. If not, we would be trying to
-                // connect a block where our accumulator isn't the right one. So the proof will
-                // always be invalid.
-                if height != validation_index + 1 {
-                    Err(BlockValidationErrors::BlockDoesntExtendTip)?;
-                }
-
-                height
-            }
-        };
-
-        // Clone inputs only if a subscriber wants spent utxos
-        let inputs_for_notifications = self
-            .inner
-            .read()
-            .subscribers
-            .iter()
-            .any(|subscriber| subscriber.wants_spent_utxos())
-            .then(|| inputs.clone());
-
+        let height = self.next_height(block)?;
         let acc = Consensus::update_acc(&self.acc(), block, height, proof, del_hashes)?;
-        self.validate_block_no_acc(block, height, inputs)?;
+        self.connect_validated(block, height, inputs, acc)
+    }
 
-        self.update_view(height, &block.header, acc)?;
-
-        info!(
-            "New tip! hash={} height={height} tx_count={}",
-            block.block_hash(),
-            block.txdata.len()
-        );
-
-        #[cfg(feature = "metrics")]
-        metrics::get_metrics().block_height.set(height.into());
-
-        if !self.is_in_ibd() || height % 100_000 == 0 {
-            self.flush()?;
-        }
-
-        // Notify others we have a new block
-        self.notify(block, height, inputs_for_notifications.as_ref());
-        Ok(height)
+    fn connect_block_with_coins(
+        &self,
+        block: &Block,
+        inputs: HashMap<OutPoint, UtxoData>,
+    ) -> Result<u32, BlockchainError> {
+        let height = self.next_height(block)?;
+        self.connect_validated(block, height, inputs, self.acc())
     }
 
     fn handle_transaction(&self) -> Result<(), BlockchainError> {

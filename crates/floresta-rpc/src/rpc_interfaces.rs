@@ -243,6 +243,9 @@ pub enum RpcMethods {
     GetBlockTemplate,
     SubmitBlock,
     GetUtreexoProofStatus,
+
+    /// Returns the state of the transactions ready to be mined
+    GetTxPoolStatus,
     GetRawMempool,
     ValidateAddress,
 

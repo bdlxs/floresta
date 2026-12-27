@@ -127,10 +127,9 @@ impl ChainParams {
                         | bitcoinkernel::VERIFY_CHECKLOCKTIMEVERIFY
                         | bitcoinkernel::VERIFY_DERSIG,
                 ),
-                // Only to replay public transactions through the selection. The mining RPCs
-                // and local block submission stay regtest-only.
-                Network::Signet | Network::Testnet4 => Some(flags),
-                Network::Bitcoin | Network::Testnet => None,
+                // The mining RPCs decide on their own which networks they accept.
+                Network::Bitcoin | Network::Signet | Network::Testnet4 => Some(flags),
+                Network::Testnet => None,
             }
         }
         #[cfg(not(feature = "bitcoinkernel"))]

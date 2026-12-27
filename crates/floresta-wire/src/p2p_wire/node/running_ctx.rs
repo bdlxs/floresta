@@ -186,7 +186,7 @@ where
 
         // if we have 10 connections, but not a single utreexo or CBF one, disconnect one random
         // peer and create a utreexo and CBS connection
-        if !self.has_utreexo_peers() {
+        if !self.has_all_coins() && !self.has_utreexo_peers() {
             if self.connected_peers() >= RunningNode::MAX_OUTGOING_PEERS {
                 self.peers
                     .values()
@@ -225,6 +225,10 @@ where
     ///
     /// [halt and catch fire]: https://en.wikipedia.org/wiki/Halt_and_Catch_Fire_(computing)
     pub fn backfill(&self, done_flag: std::sync::mpsc::Sender<()>) -> Result<bool, WireError> {
+        if self.has_all_coins() {
+            // Our coins come from a node that validated these blocks, and we have no proofs
+            return Ok(false);
+        }
         // try finding the last state of the sync node
         let state = std::fs::read(self.config.datadir.join(".sync_node_state"));
         // try to recover from the disk state, if it exists. Otherwise, start from genesis
