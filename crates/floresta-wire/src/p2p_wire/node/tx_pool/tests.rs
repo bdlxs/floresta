@@ -279,15 +279,47 @@ fn a_reorg_gives_transactions_back() {
 }
 
 #[test]
-fn downloads_each_transaction_once() {
-    let mut pool = TxPool::default();
-    let ids = |range: std::ops::Range<u32>| -> Vec<Txid> {
-        (range.map(|n| Txid::hash(&n.to_le_bytes()))).collect()
-    };
-    assert_eq!(pool.request(ids(0..10)), ids(0..10));
-    assert_eq!(pool.request(ids(5..12)), ids(10..12));
-    assert!(pool.received(&ids(0..1)[0]));
-    assert!(!pool.received(&ids(0..1)[0]));
-    assert!(!pool.received(&ids(50..51)[0]));
-    assert_eq!(pool.request(ids(100..20_000)).len(), MAX_REQUESTED - 11);
+fn a_removed_witness_does_not_block_the_right_one() {
+    let mut net = Net::new(32);
+    // Pay to the hash of a script that anyone can spend, but only with its witness
+    let mut funding = tx(
+        &[OutPoint::new(Txid::from_byte_array([8; 32]), 0)],
+        &[10_000],
+    );
+    funding.output[0].script_pubkey = open_script().to_p2wsh();
+    net.mine(0, std::slice::from_ref(&funding));
+    let mut good = tx(&[out(&funding, 0)], &[9_000]);
+    let stripped = good.clone();
+    good.input[0].witness.push(open_script().as_bytes());
+    assert_eq!(net.accept(&stripped), Err(Refused::Invalid));
+    assert_eq!(net.accept(&good), Ok(()));
+}
+
+#[test]
+fn fees_have_a_floor_and_replacements_pay_for_themselves() {
+    let mut net = Net::new(32);
+    let funding = net.fund(&[100_000, 100_000]);
+    assert_eq!(
+        net.accept(&tx(&[out(&funding, 1)], &[100_000])),
+        Err(Refused::LowFee)
+    );
+    let first = tx(&[out(&funding, 0)], &[99_000]);
+    assert_eq!(net.accept(&first), Ok(()));
+    let one_more = tx(&[out(&funding, 0)], &[98_999]);
+    assert_eq!(net.accept(&one_more), Err(Refused::Conflict));
+}
+
+#[test]
+fn a_replacement_respects_the_size_limit() {
+    let mut net = Net::new(32);
+    let funding = net.fund(&[1_000_000, 1_000_000]);
+    let first = tx(&[out(&funding, 0)], &[999_000]);
+    let other = tx(&[out(&funding, 1)], &[900_000]);
+    assert_eq!(net.accept(&first), Ok(()));
+    assert_eq!(net.accept(&other), Ok(()));
+    // Pretend that the pool is full of transactions that pay more
+    net.pool.bytes = MAX_BYTES;
+    let mut bigger = tx(&[out(&funding, 0)], &[980_000]);
+    bigger.output.extend(tx(&[], &[1; 20]).output);
+    assert_eq!(net.accept(&bigger), Err(Refused::Unavailable));
 }

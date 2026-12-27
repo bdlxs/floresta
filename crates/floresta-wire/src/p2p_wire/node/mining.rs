@@ -28,6 +28,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 impl<Chain: ChainBackend> NodeCommon<Chain> {
+    /// Takes over the coin base once its update in the background is done.
+    pub(super) fn follow_coin_base(&mut self) {
+        if let Some(recent) = &mut self.recent {
+            recent.finish_settling();
+        }
+    }
+
     /// Updates the recent coins and the transactions to mine after connecting `block`.
     pub(super) fn follow_recent(&mut self, block: &Block) {
         let Some(recent) = &mut self.recent else {

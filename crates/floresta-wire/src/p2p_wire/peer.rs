@@ -609,7 +609,8 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                     self.handle_ping(nonce).await?;
                 }
                 NetworkMessage::FeeFilter(_) => {
-                    self.write(NetworkMessage::FeeFilter(1000)).await?;
+                    let rate = crate::p2p_wire::node::tx_pool::MIN_FEE_RATE;
+                    self.write(NetworkMessage::FeeFilter(rate as i64)).await?;
                 }
                 NetworkMessage::AddrV2(addresses) => {
                     // As per BIP 155, limit the number of addresses to 1,000

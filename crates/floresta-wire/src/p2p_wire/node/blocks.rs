@@ -104,6 +104,10 @@ pub(crate) enum BlockStructureCheckOutcome {
     UserRequestRetried,
 }
 
+/// How long blocks may be validated in a row while catching up, and the pause that follows.
+const CATCH_UP_SLICE: Duration = Duration::from_millis(500);
+const CATCH_UP_PAUSE: Duration = Duration::from_millis(100);
+
 impl<T, Chain> UtreexoNode<Chain, T>
 where
     T: 'static + Default + NodeContext,
@@ -468,6 +472,7 @@ where
     where
         Chain::Error: From<UtreexoLeafError>,
     {
+        let start = Instant::now();
         loop {
             let best_block = self.chain.get_best_block()?.0;
             let next_block = self.chain.get_validation_index()? + 1;
@@ -488,6 +493,17 @@ where
             };
 
             if self.has_all_coins() {
+                // While catching up, leave time to answer users and peers. The next message or
+                // maintenance tick resumes from here
+                let paused = |last: Instant| last.elapsed() < CATCH_UP_PAUSE;
+                if next_block < best_block
+                    && (start.elapsed() >= CATCH_UP_SLICE || self.last_catch_up.is_some_and(paused))
+                {
+                    if start.elapsed() >= CATCH_UP_SLICE {
+                        self.last_catch_up = Some(Instant::now());
+                    }
+                    return Ok(());
+                }
                 if !self.process_block_with_coins(next_block, next_block_hash)? {
                     return Ok(());
                 }
@@ -642,6 +658,9 @@ where
                 return Ok(false);
             }
             common.tx_pool.replay(&common.chain, recent, disconnected);
+        }
+        if recent.lagging() {
+            return Ok(false);
         }
         let (block, peer) = (pending.block.clone(), pending.peer);
         let inputs = match recent.inputs(&common.chain, &block) {

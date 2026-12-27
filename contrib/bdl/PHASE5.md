@@ -38,7 +38,7 @@ sans aucun pair Utreexo et peut miner les transactions anciennes.
 * `recent_coins/base.rs` : la base, importée une fois depuis Bitcoin Core et
   refusée si son empreinte diffère. Elle n'avance que par blocs entiers, dans
   une seule transaction disque.
-* Les blocs récents (144 à 288) restent en mémoire. Une réorganisation ne
+* Les blocs récents (144 à 180 en temps normal) restent en mémoire. Une réorganisation ne
   touche donc pas la base.
 * L'accumulateur Utreexo n'est plus suivi : ce répertoire de données ne peut
   pas revenir au mode avec preuves.

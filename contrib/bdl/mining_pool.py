@@ -53,18 +53,20 @@ def holds(rpc, count):
 
 
 def same(core, rpc):
-    """Both templates hold the same transactions for the same reward."""
-    ours, model = template(rpc), template(core)
-    assert ids(ours) == ids(model), (len(ids(ours)), len(ids(model)))
-    assert ours["coinbasevalue"] == model["coinbasevalue"]
-    fees = {tx["txid"]: tx["fee"] for tx in model["transactions"]}
-    seen = set()
-    for n, tx in enumerate(ours["transactions"], 1):
-        assert tx["fee"] == fees[tx["txid"]]
-        assert all(d < n for d in tx["depends"])
-        seen.add(tx["txid"])
+    """Our template holds what Core has, at the same fees, and Core accepts the block.
+
+    Core caches its own template for five seconds, so ask its mempool and its validation.
+    """
+    ours, model = template(rpc), core("getrawmempool", True)
+    fees = {tx["txid"]: tx["fee"] for tx in ours["transactions"]}
+    assert fees == {k: round(v["fees"]["base"] * 1e8) for k, v in model.items()}
+    assert all(d < n for n, tx in enumerate(ours["transactions"], 1) for d in tx["depends"])
+    raw = mine(ours, bytes.fromhex("0014" + "11" * 20))[0]
+    verdict = core("getblocktemplate", dict(RULES, mode="proposal", data=raw))
+    assert verdict is None, verdict
+    parent = template(core)
     for field in ("height", "previousblockhash", "bits", "target", "mintime"):
-        assert ours[field] == model[field], field
+        assert ours[field] == parent[field], field
     return ours
 
 

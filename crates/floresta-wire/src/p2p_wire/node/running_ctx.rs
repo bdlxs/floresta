@@ -483,6 +483,9 @@ where
 
         // Check if some of our peers have timed out a request
         try_and_log!(self.check_for_timeout());
+        let late = self.common.tx_pool.retries(None);
+        self.request_transactions(late);
+        self.common.follow_coin_base();
 
         // Open new feeler connection periodically
         periodic_job!(

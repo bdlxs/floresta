@@ -11,22 +11,11 @@ from pathlib import Path
 
 from autonomy import follow, wait
 from bridge import bridge
-from endurance import Local, mine
-from mining_pool import RULES, STATUS, coins, publish, send, template
+from endurance import Local
+from mining_pool import STATUS, coins, publish, same, send, template
 from native_test import ROOT, daemon, port, regtest
 
 WINDOW = 100
-
-
-def same(core, rpc):
-    """Core caches its template for five seconds, so ask its mempool and its validation."""
-    ours, model = template(rpc), core("getrawmempool", True)
-    fees = {tx["txid"]: tx["fee"] for tx in ours["transactions"]}
-    assert fees == {k: round(v["fees"]["base"] * 1e8) for k, v in model.items()}
-    raw = mine(ours, bytes.fromhex("0014" + "11" * 20))[0]
-    verdict = core("getblocktemplate", dict(RULES, mode="proposal", data=raw))
-    assert verdict is None, verdict
-    return ours
 
 
 def settle(core, rpc, what):

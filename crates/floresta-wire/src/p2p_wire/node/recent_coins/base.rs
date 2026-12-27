@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use bitcoin::Block;
 use bitcoin::BlockHash;
@@ -47,7 +48,7 @@ const IMPORT_CACHE_BYTES: usize = 512 << 20;
 const IMPORT_BATCH: u64 = 4_000_000;
 
 pub(in crate::p2p_wire::node) struct CoinBase {
-    db: Database,
+    db: Arc<Database>,
     coins: ReadOnlyTable<&'static Key, &'static [u8]>,
     tip: (u32, BlockHash),
 }
@@ -172,6 +173,55 @@ impl<R: Read> Snapshot<R> {
     }
 }
 
+/// Applies the blocks that follow the tip, all or nothing, and returns the new tip.
+pub(super) fn advance(
+    db: &Database,
+    tip: (u32, BlockHash),
+    blocks: impl Iterator<Item = Result<Block>>,
+) -> Result<(u32, BlockHash)> {
+    let (mut height, mut hash) = tip;
+    // `None` for a spent coin. Those created and spent here never reach the disk.
+    let mut changes: BTreeMap<Key, Option<Vec<u8>>> = BTreeMap::new();
+    for block in blocks {
+        let block = block?;
+        if block.header.prev_blockhash != hash {
+            return Err("blocks out of order".into());
+        }
+        (height, hash) = (height + 1, block.block_hash());
+        for tx in &block.txdata {
+            for input in tx.input.iter().filter(|_| !tx.is_coinbase()) {
+                let key = key(&input.previous_output);
+                if !matches!(changes.remove(&key), Some(Some(_))) {
+                    changes.insert(key, None);
+                }
+            }
+            let txid = tx.compute_txid();
+            for (vout, output) in tx.output.iter().enumerate() {
+                if !Consensus::is_unspendable(&output.script_pubkey) {
+                    let coin = Coin::new(output, height, tx.is_coinbase());
+                    let p = OutPoint::new(txid, vout as u32);
+                    changes.insert(key(&p), Some(encode(&coin)));
+                }
+            }
+        }
+    }
+    let mut write = db.begin_write()?;
+    // Otherwise reopening after a crash reads the whole file
+    write.set_quick_repair(true);
+    {
+        let mut table = write.open_table(COINS)?;
+        for (key, change) in &changes {
+            match change {
+                Some(data) => drop(table.insert(key, &data[..])?),
+                None => drop(table.remove(key)?.ok_or("a spent coin is missing")?),
+            }
+        }
+        (write.open_table(TIP)?).insert((), (height, hash.as_byte_array()))?;
+    }
+    write.commit()?;
+    Ok((height, hash))
+}
+
 impl CoinBase {
     /// Opens the coins saved in `dir`, or `None` if there is no complete set.
     pub fn open(dir: &Path) -> Result<Option<Self>> {
@@ -191,7 +241,11 @@ impl CoinBase {
         };
         let Some(tip) = tip else { return Ok(None) };
         let coins = read.open_table(COINS)?;
-        Ok(Some(Self { db, coins, tip }))
+        Ok(Some(Self {
+            db: Arc::new(db),
+            coins,
+            tip,
+        }))
     }
 
     /// Imports a snapshot whose contents must match `expected`, Core's `hash_serialized_3`.
@@ -260,7 +314,8 @@ impl CoinBase {
         if found.to_byte_array().iter().rev().ne(expected.iter()) {
             return Err(format!("wrong snapshot: its hash is {found}").into());
         }
-        let write = db.begin_write()?;
+        let mut write = db.begin_write()?;
+        write.set_quick_repair(true);
         (write.open_table(TIP)?).insert((), (height, block.as_byte_array()))?;
         write.commit()?;
         drop(db);
@@ -279,47 +334,15 @@ impl CoinBase {
         Ok(Some(decode(data.value()).ok_or("damaged coin")?))
     }
 
-    /// Applies the blocks that follow the tip, all or nothing.
-    pub fn advance(&mut self, blocks: &[Block]) -> Result<()> {
-        let (mut height, mut hash) = self.tip;
-        // `None` for a spent coin. Those created and spent here never reach the disk.
-        let mut changes: BTreeMap<Key, Option<Vec<u8>>> = BTreeMap::new();
-        for block in blocks {
-            if block.header.prev_blockhash != hash {
-                return Err("blocks out of order".into());
-            }
-            (height, hash) = (height + 1, block.block_hash());
-            for tx in &block.txdata {
-                for input in tx.input.iter().filter(|_| !tx.is_coinbase()) {
-                    let key = key(&input.previous_output);
-                    if !matches!(changes.remove(&key), Some(Some(_))) {
-                        changes.insert(key, None);
-                    }
-                }
-                let txid = tx.compute_txid();
-                for (vout, output) in tx.output.iter().enumerate() {
-                    if !Consensus::is_unspendable(&output.script_pubkey) {
-                        let coin = Coin::new(output, height, tx.is_coinbase());
-                        let p = OutPoint::new(txid, vout as u32);
-                        changes.insert(key(&p), Some(encode(&coin)));
-                    }
-                }
-            }
-        }
-        let write = self.db.begin_write()?;
-        {
-            let mut table = write.open_table(COINS)?;
-            for (key, change) in &changes {
-                match change {
-                    Some(data) => drop(table.insert(key, &data[..])?),
-                    None => drop(table.remove(key)?.ok_or("a spent coin is missing")?),
-                }
-            }
-            (write.open_table(TIP)?).insert((), (height, hash.as_byte_array()))?;
-        }
-        write.commit()?;
+    /// What [`advance`] needs to work in another thread. Reads keep seeing the current tip.
+    pub fn writer(&self) -> (Arc<Database>, (u32, BlockHash)) {
+        (self.db.clone(), self.tip)
+    }
+
+    /// Reads from the tip written by [`advance`].
+    pub fn reload(&mut self, tip: (u32, BlockHash)) -> Result<()> {
         self.coins = self.db.begin_read()?.open_table(COINS)?;
-        self.tip = (height, hash);
+        self.tip = tip;
         Ok(())
     }
 

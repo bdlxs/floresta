@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::time::Duration;
 use std::time::Instant;
 
 use bitcoin::Block;
@@ -24,6 +23,11 @@ use floresta_chain::pruned_utreexo::consensus::LockTimeCutoff;
 use super::local_proofs::selection::Entry;
 use super::local_proofs::selection::fill_block;
 use super::recent_coins::RecentCoins;
+use crate::node_context::PeerId;
+
+mod requests;
+
+use self::requests::Requests;
 
 /// Serialized size of the transactions we keep. The memory used is about twice as much.
 const MAX_BYTES: usize = 64_000_000;
@@ -35,9 +39,9 @@ const MAX_ANCESTORS: usize = 25;
 /// How many refused transactions we remember, to not download them from every peer.
 const MAX_REFUSED: usize = 100_000;
 
-/// How long to wait for a transaction before asking another peer, and how many we wait for.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_REQUESTED: usize = 5_000;
+/// The lowest fee, in satoshis per 1000 virtual bytes, and the least a replacement adds to it.
+/// This is the default of Bitcoin Core.
+pub(crate) const MIN_FEE_RATE: u64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused {
@@ -49,6 +53,8 @@ pub(crate) enum Refused {
     Invalid,
     /// It spends a coin already spent here, without paying enough to replace that transaction.
     Conflict,
+    /// It pays less than [`MIN_FEE_RATE`].
+    LowFee,
     /// The pool is full, or not ready yet.
     Unavailable,
 }
@@ -75,7 +81,7 @@ pub(crate) struct TxPool {
     spenders: HashMap<OutPoint, Txid>,
     refused: HashSet<Txid>,
     refused_order: VecDeque<Txid>,
-    requested: HashMap<Txid, Instant>,
+    requests: Requests,
     bytes: usize,
     pub counters: Counters,
 }
@@ -100,26 +106,27 @@ impl TxPool {
     }
 
     /// Picks what to download among the transactions announced by a peer.
-    pub fn request(&mut self, mut announced: Vec<Txid>) -> Vec<Txid> {
-        announced.retain(|txid| self.wants(txid));
-        if self.requested.len() + announced.len() > MAX_REQUESTED {
-            (self.requested).retain(|_, when| when.elapsed() < REQUEST_TIMEOUT);
-        }
-        let now = Instant::now();
-        announced.retain(|txid| {
-            let pending = (self.requested.get(txid)).is_some_and(|t| t.elapsed() < REQUEST_TIMEOUT);
-            if pending || self.requested.len() >= MAX_REQUESTED {
-                return false;
-            }
-            self.requested.insert(*txid, now);
-            true
-        });
+    pub fn request(&mut self, peer: PeerId, mut announced: Vec<Txid>) -> Vec<Txid> {
+        announced.retain(|txid| self.wants(txid) && self.requests.ask(peer, *txid));
         announced
     }
 
-    /// Whether we asked for this transaction. The others aren't worth verifying.
-    pub fn received(&mut self, txid: &Txid) -> bool {
-        self.requested.remove(txid).is_some()
+    /// Whether we asked this peer for this transaction. The others aren't worth verifying.
+    pub fn received(&mut self, peer: PeerId, txid: &Txid) -> bool {
+        self.requests.received(peer, txid)
+    }
+
+    /// The peer doesn't have this transaction anymore. Returns who to ask instead.
+    pub fn not_found(&mut self, peer: PeerId, txid: &Txid) -> Option<PeerId> {
+        self.requests.failed(peer, txid)
+    }
+
+    /// What to ask to other peers, because the first ones are late or gone.
+    pub fn retries(&mut self, gone: Option<PeerId>) -> Vec<(PeerId, Txid)> {
+        match gone {
+            Some(peer) => self.requests.disconnected(peer),
+            None => self.requests.expire(Instant::now()),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -147,14 +154,15 @@ impl TxPool {
             Err(Refused::UnknownCoin) => self.counters.unknown_coin += 1,
             Err(Refused::Invalid) => self.counters.invalid += 1,
             Err(Refused::Conflict) => self.counters.conflict += 1,
+            Err(Refused::LowFee) => {}
             Err(Refused::Known | Refused::Unavailable) => return result,
         }
-        // The txid doesn't commit to the signatures: a peer could send a wrong copy to make us
-        // refuse the right one
+        // The txid doesn't commit to the witness. A peer could remove it, alter it or pad it to
+        // make us refuse the right transaction, so only remember what doesn't depend on it
         let certain = match result {
-            Ok(()) => false,
-            Err(Refused::Invalid) => !segwit,
-            Err(_) => true,
+            Err(Refused::UnknownCoin) => true,
+            Err(Refused::Conflict | Refused::LowFee) => !segwit,
+            _ => false,
         };
         if certain && self.refused.insert(txid) {
             self.refused_order.push_back(txid);
@@ -216,6 +224,10 @@ impl TxPool {
             Consensus::verify_transaction(&tx, &mut utxos, height, cutoff, true, flags)
                 .map_err(|_| Refused::Invalid)?;
         let fee = (value - out).to_sat();
+        let min_fee = (weight * MIN_FEE_RATE).div_ceil(4_000);
+        if fee < min_fee {
+            return Err(Refused::LowFee);
+        }
 
         let rivals: HashSet<Txid> = inputs
             .clone()
@@ -229,13 +241,14 @@ impl TxPool {
                 let old = &self.entries[id];
                 u128::from(fee) * u128::from(old.weight) > u128::from(old.fee) * u128::from(weight)
             });
-            if fee <= paid || !better || ancestors.iter().any(|id| evicted.contains(id)) {
+            if fee < paid + min_fee || !better || ancestors.iter().any(|id| evicted.contains(id)) {
                 return Err(Refused::Conflict);
             }
         }
         let size = tx.total_size();
-        if self.bytes + size > MAX_BYTES && evicted.is_empty() {
-            self.make_room(fee, weight, &ancestors)?;
+        let freed = evicted.iter().map(|id| self.txs[id].tx.total_size());
+        if self.bytes - freed.sum::<usize>() + size > MAX_BYTES {
+            self.make_room(fee, weight, size, &ancestors)?;
         }
         self.counters.replaced += evicted.len() as u64;
         for id in evicted {
@@ -292,7 +305,13 @@ impl TxPool {
     }
 
     /// Drops the transactions that pay the least per byte, down to 90 % of the limit.
-    fn make_room(&mut self, fee: u64, weight: u64, keep: &HashSet<Txid>) -> Result<(), Refused> {
+    fn make_room(
+        &mut self,
+        fee: u64,
+        weight: u64,
+        size: usize,
+        keep: &HashSet<Txid>,
+    ) -> Result<(), Refused> {
         let rate = |fee: u64, weight: u64| u128::from(fee) * 1_000_000 / u128::from(weight);
         let mut ranked: Vec<_> = (self.entries.iter())
             .map(|(id, entry)| (rate(entry.fee, entry.weight), *id))
@@ -315,7 +334,10 @@ impl TxPool {
                 }
             }
         }
-        Ok(())
+        match self.bytes + size <= MAX_BYTES {
+            true => Ok(()),
+            false => Err(Refused::Unavailable),
+        }
     }
 
     /// Follows a validated block that extends the tip.
@@ -351,6 +373,7 @@ impl TxPool {
     ) {
         let old = std::mem::take(self);
         self.counters = old.counters.clone();
+        self.requests = old.requests;
         let pooled = old.txs.into_values().map(|pooled| pooled.tx);
         let mut waiting: Vec<_> = disconnected.into_iter().chain(pooled).collect();
         loop {

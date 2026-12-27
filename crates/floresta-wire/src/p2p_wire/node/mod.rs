@@ -14,7 +14,7 @@ pub(crate) mod recent_coins;
 pub mod running_ctx;
 pub mod swift_sync_ctx;
 pub mod sync_ctx;
-mod tx_pool;
+pub(crate) mod tx_pool;
 mod user_req;
 
 use core::fmt::Debug;
@@ -398,6 +398,9 @@ pub struct NodeCommon<Chain: ChainBackend> {
     pub(crate) last_get_address_request: Instant,
     pub(crate) last_send_addresses: Instant,
     pub(crate) block_sync_avg: Ema,
+
+    /// When we last paused the validation of blocks to answer users and peers.
+    pub(crate) last_catch_up: Option<Instant>,
     pub(crate) last_feeler: Instant,
     pub(crate) startup_time: Instant,
     pub(crate) last_dns_seed_call: Instant,
@@ -498,6 +501,7 @@ where
                 startup_time: Instant::now(),
                 // The last 1k blocks account for 50% of the EMA weight, the last 2k for 75%, etc.
                 block_sync_avg: Ema::with_half_life_1000(),
+                last_catch_up: None,
                 last_filter: chain.get_block_hash(0).unwrap(),
                 block_filters,
                 inflight: HashMap::new(),

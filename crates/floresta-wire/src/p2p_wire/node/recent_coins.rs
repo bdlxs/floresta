@@ -21,6 +21,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use bitcoin::Amount;
@@ -87,8 +88,20 @@ pub(crate) struct RecentCoins {
     spent: HashMap<OutPoint, u32>,
     /// The height at which rebuilding failed, to not try again until it changes.
     failed: Option<u32>,
+    /// The coin base moving forward in the background, see `start_settling`.
+    settling: Option<JoinHandle<base::Result<(u32, BlockHash)>>>,
     /// A block that spends a coin we don't have. We stay before it.
     pub refused: Option<BlockHash>,
+}
+
+fn path(dir: &Path, height: u32, hash: BlockHash) -> PathBuf {
+    dir.join(format!("{height}-{hash}"))
+}
+
+/// Reads a saved block, unless it is damaged.
+fn read(dir: &Path, height: u32, hash: BlockHash) -> Option<Block> {
+    let block: Block = deserialize(&fs::read(path(dir, height, hash)).ok()?).ok()?;
+    (block.block_hash() == hash && block.check_merkle_root()).then_some(block)
 }
 
 impl RecentCoins {
@@ -149,6 +162,7 @@ impl RecentCoins {
             base,
             spent: HashMap::new(),
             failed: None,
+            settling: None,
             refused: None,
         };
         new.rebuild(chain);
@@ -174,7 +188,7 @@ impl RecentCoins {
     }
 
     fn path(&self, height: u32, hash: BlockHash) -> PathBuf {
-        self.dir.join(format!("{height}-{hash}"))
+        path(&self.dir, height, hash)
     }
 
     /// Saves a block about to be connected, so that a restart never finds a validated block
@@ -302,8 +316,7 @@ impl RecentCoins {
     }
 
     fn read(&self, height: u32, hash: BlockHash) -> Option<Block> {
-        let block: Block = deserialize(&fs::read(self.path(height, hash)).ok()?).ok()?;
-        (block.block_hash() == hash && block.check_merkle_root()).then_some(block)
+        read(&self.dir, height, hash)
     }
 
     fn apply(&mut self, block: &Block, height: u32) {
@@ -331,10 +344,14 @@ impl RecentCoins {
         let Some((height, _)) = self.tip else { return };
         let mut oldest = (height + 1).saturating_sub(self.window);
         if let Some((saved, _)) = self.base_tip() {
-            // Writing many blocks at once skips the coins that live less than that
-            if oldest > saved + self.window {
-                if let Err(e) = self.settle(chain, oldest - 1) {
-                    tracing::error!("Can't update the coin base: {e}");
+            // Writing a few blocks at once skips the coins that live less than that. Writing more
+            // saves little, as coins are spread over the whole file
+            if oldest > saved + (self.window / 4).max(1) {
+                self.finish_settling();
+                if self.settling.is_none() && self.base_tip().is_some_and(|tip| tip.0 == saved) {
+                    if let Err(e) = self.start_settling(chain, oldest - 1) {
+                        tracing::error!("Can't update the coin base: {e}");
+                    }
                 }
             }
             oldest = self.base_tip().map_or(0, |(saved, _)| saved + 1);
@@ -362,23 +379,72 @@ impl RecentCoins {
     }
 
     /// Moves the coin base forward to `last`, the last block that left the window.
-    fn settle(&mut self, chain: &impl ChainBackend, last: u32) -> base::Result<()> {
-        let start = Instant::now();
-        let Some((saved, _)) = self.base_tip() else {
+    ///
+    /// This takes minutes on a slow disk, so it runs in its own thread. Until it is done, the
+    /// window keeps the blocks concerned and the base is read at its previous block.
+    fn start_settling(&mut self, chain: &impl ChainBackend, last: u32) -> base::Result<()> {
+        let Some(base) = &self.base else {
             return Ok(());
         };
-        let blocks = (saved + 1..=last)
-            .map(|height| self.load(chain, height).ok_or("missing block"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (db, tip) = base.writer();
+        let blocks = (tip.0 + 1..=last)
+            .map(|height| Some((height, chain.get_block_hash(height).ok()?)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("unknown block")?;
         // After a crash, the chain must not restart behind the base
         chain.flush()?;
-        if let Some(base) = &mut self.base {
-            base.advance(&blocks)?;
-        }
-        self.coins.retain(|_, coin| coin.height() > last);
-        self.spent.retain(|_, height| *height > last);
-        tracing::info!("Coin base moved to block {last} in {:?}", start.elapsed());
+        let dir = self.dir.clone();
+        let work = move || {
+            let start = Instant::now();
+            // One at a time: many decoded blocks take a lot of memory
+            let blocks = (blocks.into_iter())
+                .map(|(height, hash)| read(&dir, height, hash).ok_or("missing block".into()));
+            let tip = base::advance(&db, tip, blocks)?;
+            tracing::info!(
+                "Coin base moved to block {} in {:?}",
+                tip.0,
+                start.elapsed()
+            );
+            Ok(tip)
+        };
+        let thread = std::thread::Builder::new().name("coin-base".into());
+        self.settling = Some(thread.spawn(work)?);
         Ok(())
+    }
+
+    /// Whether new blocks must wait for the disk, or the memory would grow forever. This only
+    /// happens when catching up. The node still answers in the meantime.
+    pub fn lagging(&mut self) -> bool {
+        self.finish_settling();
+        let (Some((height, _)), Some((saved, _))) = (self.tip, self.base_tip()) else {
+            return false;
+        };
+        self.settling.is_some() && height > saved + 2 * self.window
+    }
+
+    /// Uses the new coin base if it is ready.
+    pub fn finish_settling(&mut self) {
+        let ready = (self.settling.as_ref()).is_some_and(|thread| thread.is_finished());
+        let Some(thread) = self.settling.take_if(|_| ready) else {
+            return;
+        };
+        let result = match thread.join() {
+            Ok(result) => result,
+            Err(_) => Err("the thread panicked".into()),
+        };
+        let done = result.and_then(|tip| {
+            if let Some(base) = &mut self.base {
+                base.reload(tip)?;
+            }
+            Ok(tip.0)
+        });
+        match done {
+            Ok(last) => {
+                self.coins.retain(|_, coin| coin.height() > last);
+                self.spent.retain(|_, height| *height > last);
+            }
+            Err(e) => tracing::error!("Can't update the coin base: {e}"),
+        }
     }
 
     /// Whether every coin is up to date with the validated chain.

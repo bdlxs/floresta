@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -7,12 +8,14 @@ use std::time::UNIX_EPOCH;
 
 use bitcoin::BlockHash;
 use bitcoin::Transaction;
+use bitcoin::Txid;
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::AddrV2Message;
 use bitcoin::p2p::message_blockdata::Inventory;
 use floresta_chain::ChainBackend;
 use floresta_common::service_flags;
 use floresta_common::service_flags_strings;
+use floresta_common::try_and_log;
 use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::IteratorRandom;
@@ -488,7 +491,11 @@ where
     }
 
     /// Handles a NOTFOUND inventory by completing any matching inflight user request with `None`.
-    pub(crate) fn handle_notfound_msg(&mut self, inv: Inventory) -> Result<(), WireError> {
+    pub(crate) fn handle_notfound_msg(
+        &mut self,
+        inv: Inventory,
+        peer: PeerId,
+    ) -> Result<(), WireError> {
         match inv {
             Inventory::Error => {}
 
@@ -507,6 +514,9 @@ where
             }
 
             Inventory::WitnessTransaction(tx) | Inventory::Transaction(tx) => {
+                if let Some(next) = self.common.tx_pool.not_found(peer, &tx) {
+                    self.request_transactions(vec![(next, tx)]);
+                }
                 if let Some(request) = self
                     .inflight_user_requests
                     .remove(&UserRequest::MempoolTransaction(tx))
@@ -523,8 +533,20 @@ where
         Ok(())
     }
 
+    /// Asks other peers for the transactions that the first ones didn't send.
+    pub(crate) fn request_transactions(&mut self, wanted: Vec<(PeerId, Txid)>) {
+        let mut by_peer: HashMap<PeerId, Vec<Txid>> = HashMap::new();
+        for (peer, txid) in wanted {
+            by_peer.entry(peer).or_default().push(txid);
+        }
+        for (peer, txids) in by_peer {
+            // On failure, the request expires and goes to someone else
+            try_and_log!(self.send_to_peer(peer, NodeRequest::GetTransactions(txids)));
+        }
+    }
+
     /// Handles an incoming mempool transaction by completing any matching inflight user request.
-    pub(crate) fn handle_tx_msg(&mut self, tx: Transaction) -> Result<(), WireError> {
+    pub(crate) fn handle_tx_msg(&mut self, tx: Transaction, peer: PeerId) -> Result<(), WireError> {
         let txid = tx.compute_txid();
         debug!("saw a mempool transaction with txid={txid}");
 
@@ -539,7 +561,7 @@ where
         }
 
         let common = &mut self.common;
-        let asked = common.tx_pool.received(&txid);
+        let asked = common.tx_pool.received(peer, &txid);
         if let Some(coins) = common.recent.as_ref().filter(|_| asked) {
             // Our window may be shorter than the one of our peers, so never punish them
             if let Err(reason) = common.tx_pool.accept(&common.chain, coins, tx) {
@@ -570,14 +592,18 @@ where
                 Ok(None)
             }
             PeerMessages::NotFound(inv) => {
-                self.handle_notfound_msg(inv)?;
+                self.handle_notfound_msg(inv, peer)?;
                 Ok(None)
             }
             PeerMessages::NewTransactions(txids) => {
                 let common = &mut self.common;
-                let ready = (common.recent.as_ref()).is_some_and(|r| r.matches(&common.chain));
+                // Before the last block, we can't judge recent transactions
+                let synced =
+                    common.chain.get_best_block()?.0 == common.chain.get_validation_index()?;
+                let ready =
+                    synced && (common.recent.as_ref()).is_some_and(|r| r.matches(&common.chain));
                 let wanted = match ready {
-                    true => common.tx_pool.request(txids),
+                    true => common.tx_pool.request(peer, txids),
                     false => vec![],
                 };
                 if !wanted.is_empty() {
@@ -587,7 +613,7 @@ where
             }
 
             PeerMessages::Transaction(tx) => {
-                self.handle_tx_msg(tx)?;
+                self.handle_tx_msg(tx, peer)?;
                 Ok(None)
             }
             PeerMessages::UtreexoState(_) => {
@@ -652,6 +678,9 @@ where
                 }
             }
         }
+
+        let orphaned = self.common.tx_pool.retries(Some(peer));
+        self.request_transactions(orphaned);
 
         self.peer_ids.retain(|&id| id != peer);
         for v in self.peer_by_service.values_mut() {

@@ -108,6 +108,11 @@ fn imports_every_encoding_and_checks_the_hash() {
     assert_eq!((hash.to_string(), count), (good, 4));
 }
 
+fn apply(base: &mut CoinBase, blocks: &[Block]) -> Result<()> {
+    let (db, tip) = base.writer();
+    base.reload(advance(&db, tip, blocks.iter().cloned().map(Ok))?)
+}
+
 fn block(parent: BlockHash, spends: &[OutPoint], value: u64) -> Block {
     let mut block = genesis_block(Network::Regtest);
     block.header.prev_blockhash = parent;
@@ -145,12 +150,15 @@ fn advances_by_whole_blocks_or_not_at_all() {
 
     // The second block spends a coin that doesn't exist: the first one must not remain
     let wrong = block(first.block_hash(), &[OutPoint::new(id(9), 0)], 13);
-    assert!(base.advance(&[first.clone(), wrong]).is_err());
-    assert!(base.advance(std::slice::from_ref(&second)).is_err(), "gap");
+    assert!(apply(&mut base, &[first.clone(), wrong]).is_err());
+    assert!(
+        apply(&mut base, std::slice::from_ref(&second)).is_err(),
+        "gap"
+    );
     assert_eq!(base.tip(), (7, start));
     assert!(base.get(&a).unwrap().is_some());
 
-    base.advance(&[first, second.clone()]).unwrap();
+    apply(&mut base, &[first, second.clone()]).unwrap();
     drop(base);
     let base = CoinBase::open(dir.path()).unwrap().unwrap();
     assert_eq!(base.tip(), (9, second.block_hash()));
