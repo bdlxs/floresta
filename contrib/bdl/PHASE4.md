@@ -86,7 +86,7 @@ Les transactions prouvables ont toutes passé la sélection minière, scripts co
 `utreexod` 0.6.0 valide la chaîne depuis le bloc de genèse, conserve la forêt Utreexo entière et sert les preuves à Floresta. L’archive officielle correspond à l’empreinte de son manifeste, publié sans signature. `bdl-utreexod-signet.service` le lance sans accès au dossier personnel, en écoute locale seulement et sans RPC.
 
 - Désactiver l’élagage. Lorsqu’il est actif, cette version ignore les demandes de preuve des 288 derniers blocs, par une comparaison inversée dans `server.go`.
-- Sur regtest seulement, cette version efface ses blocs à chaque démarrage mais garde la forêt, qui devient fausse. Le banc repart d’un répertoire vide. Floresta a rejeté les preuves invalides produites dans ce cas. La reprise depuis le disque reste à vérifier sur signet.
+- Sur regtest seulement, cette version efface ses blocs à chaque démarrage mais garde la forêt, qui devient fausse. Le banc repart d’un répertoire vide. Floresta a rejeté les preuves invalides produites dans ce cas. Signet n’est pas concerné : après un arrêt propre à la hauteur 28 616, le pont reprend au même bloc. La validité des preuves produites ensuite reste à vérifier par Floresta à la pointe.
 - Un pont ignore sans réponse les demandes reçues avant qu’il ait le bloc. Floresta redemande la preuve dès que le pont annonce le bloc, et toutes les 10 secondes à un pair configuré à la main. Les autres pairs gardent le délai de 2 minutes.
 
 ```sh
