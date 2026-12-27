@@ -75,6 +75,7 @@ use tracing::warn;
 
 use crate::address_man::AddressState;
 use crate::block_proof::Bitmap;
+use crate::node::ConnectionKind;
 use crate::node::InflightBlock;
 use crate::node::InflightRequests;
 use crate::node::NodeNotification;
@@ -87,6 +88,9 @@ use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
 use crate::p2p_wire::error::WireError;
 use crate::p2p_wire::peer::PeerMessages;
+
+/// The most headers a peer sends at once. A shorter message ends at its tip.
+const MAX_HEADERS_PER_MESSAGE: usize = 2_000;
 
 #[derive(Debug, Default, Clone)]
 /// A p2p driver that attempts to connect with multiple peers, ask which chain are them following
@@ -196,7 +200,17 @@ where
             .or_insert(last);
 
         self.last_tip_update = Instant::now();
-        self.request_headers(last)
+        if !matches!(self.context.state, ChainSelectorState::LookingForForks(_)) {
+            return self.request_headers(last);
+        }
+
+        // We want to know this peer's own tip, so another peer can't answer in its place.
+        // A peer that is behind us never sends an empty message, only a short one.
+        if headers.len() < MAX_HEADERS_PER_MESSAGE {
+            return self.empty_headers_message(peer).await;
+        }
+        let locator = self.chain.get_block_locator_for_tip(last)?;
+        self.send_to_peer(peer, NodeRequest::GetHeaders(locator))
     }
 
     /// Parses a serialized Utreexo accumulator into a [`Stump`].
@@ -666,6 +680,28 @@ where
         Ok(())
     }
 
+    /// Asks for headers again when some peers didn't tell us their tip in time
+    ///
+    /// Peers that didn't answer are replaced, otherwise a single one could keep us here forever.
+    /// For instance, Bitcoin Core ignores `getheaders` during its own initial sync.
+    fn retry_looking_for_forks(&mut self) -> Result<(), WireError> {
+        let locator = self.chain.get_block_locator()?;
+        for peer in self.common.peer_ids.iter() {
+            let is_manual = self
+                .peers
+                .get(peer)
+                .is_some_and(|p| p.kind == ConnectionKind::Manual);
+
+            let request = match is_manual || self.context.done_peers.contains(peer) {
+                true => NodeRequest::GetHeaders(locator.clone()),
+                false => NodeRequest::Shutdown,
+            };
+            try_and_log!(self.send_to_peer(*peer, request));
+        }
+
+        Ok(())
+    }
+
     async fn is_our_chain_invalid(&mut self, other_tip: BlockHash) -> Result<(), WireError> {
         let fork = self.chain.get_fork_point(other_tip)?;
         let fork_height = self.chain.get_block_height(&fork)?.unwrap_or(0);
@@ -870,7 +906,7 @@ where
         if let ChainSelectorState::LookingForForks(start) = self.context.state {
             if start.elapsed().as_secs() > ChainSelector::REQUEST_TIMEOUT {
                 self.context.state = ChainSelectorState::LookingForForks(Instant::now());
-                self.poke_peers()?;
+                self.retry_looking_for_forks()?;
             }
         }
 
@@ -1062,6 +1098,8 @@ mod tests {
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
     use rustreexo::node_hash::BitcoinNodeHash;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -1177,6 +1215,55 @@ mod tests {
                 ],
             },
         );
+    }
+
+    /// A node looking for forks, where only [`PEER_TEST`] didn't tell its tip yet.
+    fn node_waiting_for_peer() -> (TestNode, UnboundedReceiver<NodeRequest>) {
+        let mut node: TestNode = setup_unit_node();
+        let (tx, rx) = unbounded_channel();
+        node.peers.get_mut(&PEER_TEST).unwrap().channel = tx;
+        node.common.peer_ids = node.common.peers.keys().copied().collect();
+        node.context.done_peers = node.common.peer_ids.iter().copied().collect();
+        assert!(node.context.done_peers.remove(&PEER_TEST));
+        node.context.state = ChainSelectorState::LookingForForks(Instant::now());
+        (node, rx)
+    }
+
+    #[tokio::test]
+    async fn test_peer_behind_us_does_not_block_chain_selection() {
+        let (mut node, mut rx) = node_waiting_for_peer();
+        let headers = signet_headers();
+        let (full, short) = headers[1..].split_at(MAX_HEADERS_PER_MESSAGE);
+        assert!(!short.is_empty() && short.len() < MAX_HEADERS_PER_MESSAGE);
+
+        // There may be more headers: only this peer can tell
+        node.handle_headers(PEER_TEST, full.to_vec()).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeRequest::GetHeaders(_))));
+        assert!(!node.context.done_peers.contains(&PEER_TEST));
+
+        node.handle_headers(PEER_TEST, short.to_vec())
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(node.context.state, ChainSelectorState::Done);
+    }
+
+    #[tokio::test]
+    async fn test_silent_peer_is_replaced_during_chain_selection() {
+        let (mut node, mut rx) = node_waiting_for_peer();
+
+        node.peers.get_mut(&PEER_TEST).unwrap().kind = ConnectionKind::Manual;
+        node.retry_looking_for_forks().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeRequest::GetHeaders(_))));
+
+        let kind = ConnectionKind::OutboundFullRelay(ServiceFlags::NONE);
+        node.peers.get_mut(&PEER_TEST).unwrap().kind = kind;
+        node.retry_looking_for_forks().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeRequest::Shutdown)));
+
+        node.context.done_peers.insert(PEER_TEST);
+        node.retry_looking_for_forks().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeRequest::GetHeaders(_))));
     }
 
     #[tokio::test]

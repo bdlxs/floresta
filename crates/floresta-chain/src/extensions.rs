@@ -772,6 +772,10 @@ mod tests {
             unimplemented!()
         }
 
+        fn get_next_target(&self, _time: u32) -> Result<bitcoin::Target, Self::Error> {
+            unimplemented!()
+        }
+
         fn get_best_block(&self) -> Result<(u32, BlockHash), Self::Error> {
             unimplemented!()
         }

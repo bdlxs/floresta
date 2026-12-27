@@ -11,7 +11,6 @@ use bitcoin::consensus::deserialize;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::hashes::Hash;
 use bitcoin::hashes::hex::FromHex;
-use floresta_chain::extensions::HeaderExt;
 use floresta_chain::pruned_utreexo::consensus::Consensus;
 use serde_json::Value;
 use serde_json::json;
@@ -21,9 +20,15 @@ use super::res::jsonrpc_interface::JsonRpcError as Error;
 use super::server::RpcChain;
 use super::server::RpcImpl;
 
+/// Whether mainnet templates may be built, to compare them with real blocks. Never to mine.
+fn template_dry_run() -> bool {
+    std::env::var("FLORESTA_TEMPLATE_DRY_RUN").is_ok_and(|v| v == "1")
+}
+
 impl<C: RpcChain> RpcImpl<C> {
     pub(super) async fn block_template(&self, params: &Value) -> Result<Value, Error> {
-        if self.network != Network::Regtest {
+        let dry_run = self.network == Network::Bitcoin && template_dry_run();
+        if self.network != Network::Regtest && !dry_run {
             return Err(Error::MethodNotFound);
         }
         let options: Value = get_at(params, 0, "template_request")?;
@@ -33,7 +38,7 @@ impl<C: RpcChain> RpcImpl<C> {
                 .is_some_and(|rules| rules.iter().any(|r| r == "segwit"))
         {
             return Err(Error::InvalidParameterStructure(
-                "Expected regtest template with segwit".into(),
+                "Expected template with segwit".into(),
             ));
         }
         let chain = &self.chain;
@@ -58,7 +63,6 @@ impl<C: RpcChain> RpcImpl<C> {
         let (index, prev) = chain.get_best_block().map_err(|_| Error::Chain)?;
         let longpollid = format!("{prev}:{}", revision());
         let height = index.checked_add(1).ok_or(Error::Chain)?;
-        let header = chain.get_block_header(&prev).map_err(|_| Error::Chain)?;
         let mintime = chain
             .get_mtp_by_height(index)
             .map_err(|_| Error::Chain)?
@@ -72,8 +76,12 @@ impl<C: RpcChain> RpcImpl<C> {
             || chain.get_validation_index().map_err(|_| Error::Chain)? != index
             || chain.get_best_block().map_err(|_| Error::Chain)? != (index, prev)
         {
-            return Err(Error::Node("No validated regtest tip available".into()));
+            return Err(Error::Node("No validated tip available".into()));
         }
+        let curtime = u32::try_from(now)
+            .map_err(|_| Error::InvalidSystemTime)?
+            .max(mintime);
+        let target = chain.get_next_target(curtime).map_err(|_| Error::Chain)?;
         let consensus = Consensus {
             parameters: chain.get_chain_params(),
         };
@@ -111,16 +119,22 @@ impl<C: RpcChain> RpcImpl<C> {
             bitcoin::merkle_tree::calculate_root(leaves).ok_or(Error::Chain)?,
         );
         let commitment = Block::compute_witness_commitment(&root, &[0; 32]);
-        Ok(json!({
+        let mut template = json!({
             "longpollid":longpollid, "version": 0x20000000, "previousblockhash": prev, "height": height,
-            "bits": header.get_bits_hex(), "target": header.get_target_hex(),
-            "mintime": mintime, "curtime": now.max(u64::from(mintime)),
+            "bits": format!("{:08x}", target.to_compact_lossy().to_consensus()),
+            "target": serialize_hex(&target.to_be_bytes()),
+            "mintime": mintime, "curtime": curtime,
             "transactions": transactions, "coinbaseaux": {}, "coinbasevalue": reward,
             "rules": ["csv", "!segwit", "taproot"], "vbavailable": {}, "vbrequired": 0,
             "mutable": ["time"], "noncerange": "00000000ffffffff",
             "weightlimit": 4000000, "sigoplimit": 80000, "sizelimit": 4000000,
             "default_witness_commitment": format!("6a24aa21a9ed{}", serialize_hex(&commitment.to_byte_array()))
-        }))
+        });
+        if dry_run {
+            // `submitblock` stays unavailable: these templates are only meant to be checked
+            template["dryrun"] = json!(true);
+        }
+        Ok(template)
     }
 
     /// What this node can prove without asking a Utreexo peer.

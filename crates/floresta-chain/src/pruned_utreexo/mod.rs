@@ -30,6 +30,7 @@ use core::error::Error;
 use bitcoin::Block;
 use bitcoin::BlockHash;
 use bitcoin::OutPoint;
+use bitcoin::Target;
 use bitcoin::Work;
 use bitcoin::block::Header as BlockHeader;
 use bitcoin::hashes::sha256;
@@ -198,6 +199,9 @@ pub trait BlockchainInterface {
     /// Calculates the Median Time Past (MTP) for the block at `height`: the median of that
     /// block's timestamp and up to the 10 timestamps before it.
     fn get_mtp_by_height(&self, height: u32) -> Result<u32, Self::Error>;
+
+    /// Returns the target required from a block with timestamp `time` built on our best block.
+    fn get_next_target(&self, time: u32) -> Result<Target, Self::Error>;
 }
 
 /// [UpdatableChainstate] is a contract that a is expected from a chainstate
@@ -392,6 +396,10 @@ impl<T: BlockchainInterface> BlockchainInterface for Arc<T> {
 
     fn get_mtp_by_height(&self, height: u32) -> Result<u32, Self::Error> {
         T::get_mtp_by_height(self, height)
+    }
+
+    fn get_next_target(&self, time: u32) -> Result<Target, Self::Error> {
+        T::get_next_target(self, time)
     }
 
     fn get_best_block(&self) -> Result<(u32, BlockHash), Self::Error> {

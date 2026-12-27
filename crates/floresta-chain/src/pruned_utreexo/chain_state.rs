@@ -1151,6 +1151,14 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
         self.median_time_past(header)
     }
 
+    fn get_next_target(&self, time: u32) -> Result<Target, Self::Error> {
+        let (height, hash) = self.get_best_block()?;
+        let last = self.get_block_header(&hash)?;
+        // Only the timestamp of the next header matters, for the testnet minimum difficulty
+        let next = BlockHeader { time, ..last };
+        self.get_next_required_work(&last, height + 1, &next)
+    }
+
     fn get_fork_point(&self, block: BlockHash) -> Result<BlockHash, Self::Error> {
         let fork_point = self.find_fork_point(&self.get_block_header(&block)?)?;
         Ok(fork_point.block_hash())
@@ -2354,6 +2362,21 @@ mod test {
             .unwrap()
             .to_compact_lossy()
             .to_consensus()
+    }
+
+    #[test]
+    fn mainnet_retarget_matches_real_blocks() {
+        let header = |time, bits| BlockHeader {
+            time,
+            bits: CompactTarget::from_consensus(bits),
+            ..genesis_block(Network::Bitcoin).header
+        };
+        // Blocks 979,776 and 981,791 set the difficulty of block 981,792
+        let first = header(1797059800, 0x17021709);
+        let last = header(1798345860, 0x17021709);
+        let target =
+            Consensus::calc_next_work_required(&last, &first, ChainParams::from(Network::Bitcoin));
+        assert_eq!(target.to_compact_lossy().to_consensus(), 0x170238da);
     }
 
     #[test]

@@ -96,6 +96,10 @@ impl BlockchainInterface for MockChain {
         Ok(0)
     }
 
+    fn get_next_target(&self, _time: u32) -> Result<bitcoin::Target, Self::Error> {
+        unimplemented!("not needed by the unit tests")
+    }
+
     fn get_best_block(&self) -> Result<(u32, BlockHash), Self::Error> {
         let index = self.state.lock().unwrap().validation_index;
         Ok((index, BlockHash::all_zeros()))

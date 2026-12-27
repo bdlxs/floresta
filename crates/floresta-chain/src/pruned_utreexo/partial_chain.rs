@@ -419,6 +419,10 @@ impl BlockchainInterface for PartialChainState {
         self.inner().median_time_past(height)
     }
 
+    fn get_next_target(&self, _time: u32) -> Result<bitcoin::Target, Self::Error> {
+        unimplemented!("partial chainstate doesn't build blocks")
+    }
+
     fn get_best_block(&self) -> Result<(u32, bitcoin::BlockHash), Self::Error> {
         Ok((
             self.inner().final_height,
