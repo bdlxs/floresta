@@ -401,6 +401,10 @@ where
                 .unwrap();
         }
 
+        // The sync node ignores block announcements. Ask once for the headers we may have missed,
+        // otherwise we stay behind until the next block or the stale tip check.
+        try_and_log!(self.redo_inflight_request(&InflightRequests::Headers));
+
         let mut ticker = time::interval(RunningNode::MAINTENANCE_TICK);
         // If we fall behind, don't "catch up" by running maintenance repeatedly
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);

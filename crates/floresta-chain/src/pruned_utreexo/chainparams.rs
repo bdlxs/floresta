@@ -120,14 +120,18 @@ impl ChainParams {
             // The library regtest schedule still has historical activation
             // heights. Require modern default regtest rules on local candidates
             // even before those heights, without changing peer validation.
-            if self.network != Network::Regtest {
-                return None;
+            let flags = self.get_validation_flags(height, hash);
+            match self.network {
+                Network::Regtest => Some(
+                    flags
+                        | bitcoinkernel::VERIFY_CHECKLOCKTIMEVERIFY
+                        | bitcoinkernel::VERIFY_DERSIG,
+                ),
+                // Only to replay public transactions through the selection. The mining RPCs
+                // and local block submission stay regtest-only.
+                Network::Signet | Network::Testnet4 => Some(flags),
+                Network::Bitcoin | Network::Testnet => None,
             }
-            Some(
-                self.get_validation_flags(height, hash)
-                    | bitcoinkernel::VERIFY_CHECKLOCKTIMEVERIFY
-                    | bitcoinkernel::VERIFY_DERSIG,
-            )
         }
         #[cfg(not(feature = "bitcoinkernel"))]
         {

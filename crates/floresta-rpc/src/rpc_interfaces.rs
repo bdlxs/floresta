@@ -242,6 +242,7 @@ pub enum RpcMethods {
     GetBlockHeader,
     GetBlockTemplate,
     SubmitBlock,
+    GetUtreexoProofStatus,
     GetRawMempool,
     ValidateAddress,
 

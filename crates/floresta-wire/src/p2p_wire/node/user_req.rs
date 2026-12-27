@@ -109,6 +109,12 @@ where
                 return;
             }
 
+            UserRequest::ProofStatus => {
+                let status = self.common.history.status(&self.common.chain);
+                let _ = responder.send(NodeResponse::ProofStatus(status));
+                return;
+            }
+
             UserRequest::MiningTransactions(parent) => {
                 let pool = {
                     let mempool = self.mempool.lock().await;

@@ -92,8 +92,14 @@ const MAX_BLOCKS_PER_INV: u32 = 500;
 /// 10 seconds.
 const ADDRV2_MESSAGE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How long a node must wait to send another inv
+/// The window over which we count the inv messages of a peer
 const INV_MESSAGE_INTERVAL: Duration = Duration::from_secs(30); // 30 seconds
+
+/// How many inv messages a peer can send per [`INV_MESSAGE_INTERVAL`], the others are ignored.
+///
+/// Blocks are often found within seconds of each other. Every peer announces them at the same
+/// time, so ignoring the second one leaves us behind until yet another block is found.
+const MAX_INVS_PER_INTERVAL: u32 = 10;
 
 /// How many messages/sec a peer is allowed to send.
 ///
@@ -191,7 +197,8 @@ pub struct Peer<T: AsyncWrite + Unpin + Send + Sync> {
     start_time: Instant,
     last_message: Instant,
     last_addrv2: Instant,
-    last_inv: Instant,
+    /// Start of the current inv window, and how many we got since.
+    inv_window: (Instant, u32),
     current_best_block: i32,
     last_ping: Option<Instant>,
     id: u32,
@@ -540,12 +547,16 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                 NetworkMessage::Inv(inv) => {
                     let mut block_inv_elements = 0;
 
+                    if self.inv_window.0.elapsed() >= INV_MESSAGE_INTERVAL {
+                        self.inv_window = (Instant::now(), 0);
+                    }
+
                     // Silently drop
-                    if self.last_inv.elapsed() < INV_MESSAGE_INTERVAL {
+                    if self.inv_window.1 >= MAX_INVS_PER_INTERVAL {
                         return Ok(());
                     }
 
-                    self.last_inv = Instant::now();
+                    self.inv_window.1 += 1;
 
                     for inv_entry in inv {
                         match inv_entry {
@@ -809,7 +820,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             local_blocks: Default::default(),
             last_ping: None,
             last_message: Instant::now(),
-            last_inv: Instant::now() - INV_MESSAGE_INTERVAL,
+            inv_window: (Instant::now(), 0),
             last_addrv2: Instant::now() - ADDRV2_MESSAGE_INTERVAL,
             node_tx,
             services: ServiceFlags::NONE,
@@ -999,10 +1010,13 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use bitcoin::BlockHash;
     use bitcoin::Network;
+    use bitcoin::hashes::Hash;
     use bitcoin::p2p::ServiceFlags;
     use bitcoin::p2p::address::AddrV2;
     use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::message_blockdata::Inventory;
     use floresta_mempool::Mempool;
     use tokio::sync::Mutex;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -1017,6 +1031,8 @@ mod tests {
     use crate::node::ConnectionKind;
     use crate::node::NodeNotification;
     use crate::node::NodeRequest;
+    use crate::p2p_wire::peer::INV_MESSAGE_INTERVAL;
+    use crate::p2p_wire::peer::MAX_INVS_PER_INTERVAL;
     use crate::p2p_wire::peer::Peer;
     use crate::p2p_wire::peer::PeerError;
     use crate::p2p_wire::peer::PeerTimeouts;
@@ -1086,7 +1102,7 @@ mod tests {
             blocks_only: true,
             last_addrv2: Instant::now(),
             last_message: Instant::now(),
-            last_inv: Instant::now(),
+            inv_window: (Instant::now(), 0),
             send_headers: true,
             wants_addrv2: true,
             node_requests,
@@ -1135,6 +1151,40 @@ mod tests {
         // Prevents those channels from being dropped, so we don't get a `Channel` error
         drop(node_receiver);
         drop(node_sender);
+    }
+
+    #[tokio::test]
+    async fn test_close_block_announcements() {
+        let SetupData {
+            mut peer,
+            mut node_receiver,
+            actor_sender: _actor_sender,
+            node_sender: _node_sender,
+        } = create_peer();
+
+        let mut announce = async |peer: &mut Peer<Writer>, count: u32| {
+            for i in 0..count {
+                let hash = BlockHash::from_byte_array([i as u8; 32]);
+                let inv = NetworkMessage::Inv(vec![Inventory::Block(hash)]);
+                peer.handle_peer_message(inv, Instant::now()).await.unwrap();
+            }
+            let mut forwarded = 0;
+            while node_receiver.try_recv().is_ok() {
+                forwarded += 1;
+            }
+            forwarded
+        };
+
+        // Two blocks found in a row are both announced to the node
+        assert_eq!(announce(&mut peer, 2).await, 2);
+
+        // But a peer can't flood us
+        let excess = MAX_INVS_PER_INTERVAL + 5;
+        assert_eq!(announce(&mut peer, excess).await, MAX_INVS_PER_INTERVAL - 2);
+
+        // Until the next window
+        peer.inv_window.0 -= INV_MESSAGE_INTERVAL;
+        assert_eq!(announce(&mut peer, 1).await, 1);
     }
 
     #[tokio::test]

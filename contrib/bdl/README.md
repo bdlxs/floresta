@@ -1,5 +1,10 @@
 # BDL MultiPool et Floresta v0.10.0
 
+## Phase 4
+
+Voir [l’autonomie des preuves et les essais sur signet](PHASE4.md).
+Un pair Utreexo reste nécessaire sur un réseau public.
+
 ## Phase 3
 
 Voir [la persistance des preuves et les essais regtest](PHASE3.md).

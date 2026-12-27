@@ -123,6 +123,26 @@ impl<C: RpcChain> RpcImpl<C> {
         }))
     }
 
+    /// What this node can prove without asking a Utreexo peer.
+    pub(super) async fn utreexo_proof_status(&self) -> Result<Value, Error> {
+        let s = self
+            .node
+            .proof_status()
+            .await
+            .map_err(|e| Error::Node(e.to_string()))?;
+        Ok(json!({
+            "enabled": s.enabled, "synced": s.synced, "height": s.height,
+            "coins": s.coins, "limit": s.limit, "oldest_coin_height": s.oldest_coin,
+            "watched_scripts": s.watched_scripts,
+            "blocks": s.blocks, "empty_blocks": s.empty_blocks,
+            "provable_blocks": s.provable_blocks, "local_blocks": s.local_blocks,
+            "txs": s.txs, "provable_txs": s.provable_txs,
+            "inputs": s.inputs, "provable_inputs": s.provable_inputs,
+            "shadow_txs": s.shadow_txs, "shadow_selected": s.shadow_selected,
+            "failures": s.failures,
+        }))
+    }
+
     pub(super) async fn submit_block(&self, params: &Value) -> Result<Value, Error> {
         if self.network != Network::Regtest {
             return Err(Error::MethodNotFound);

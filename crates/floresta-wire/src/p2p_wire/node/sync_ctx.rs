@@ -247,7 +247,9 @@ where
         }
 
         try_and_log!(self.process_pending_blocks());
-        if !self.has_utreexo_peers() {
+        // Tracked coins may prove the next blocks without any utreexo peer
+        let autonomous = self.common.history.autonomous(&self.common.chain);
+        if !self.has_utreexo_peers() && !autonomous {
             return LoopControl::Continue;
         }
 

@@ -1,0 +1,28 @@
+[Unit]
+Description=BDL Floresta public signet trial with local Utreexo proofs
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=bdl-floresta-signet
+RuntimeDirectoryMode=0700
+StateDirectory=bdl-floresta-signet
+StateDirectoryMode=0700
+Environment=FLORESTA_PROOF_COINS=2048 FLORESTA_PROOF_SHADOW=1
+ExecStart=%h/.local/lib/bdl-floresta/florestad --network signet --data-dir %S/bdl-floresta-signet --rpc-address 127.0.0.1:38432 --rpc-cookie-file %t/bdl-floresta-signet/cookie --no-cfilters --disable-electrum --no-log-file --no-backfill
+Restart=on-failure
+RestartSec=45
+KillSignal=SIGINT
+TimeoutStopSec=120
+NoNewPrivileges=yes
+Nice=15
+CPUQuota=60%
+IOWeight=10
+MemoryHigh=600M
+MemoryMax=900M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

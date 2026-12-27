@@ -22,15 +22,14 @@ use rustreexo::stump::Stump;
 use super::Snapshot;
 
 const VERSION: &[u8] = b"BDLPRF01";
-const MAX_RECORD: u64 = 8_000_000;
+const MAX_RECORD: u64 = 16_000_000;
 
 pub(super) struct Journal {
     path: PathBuf,
-    pub limit: usize,
     pub depth: u32,
 }
 
-fn setting(name: &str, default: usize, max: usize) -> usize {
+pub(super) fn setting(name: &str, default: usize, max: usize) -> usize {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
@@ -42,7 +41,6 @@ impl Journal {
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.join("mining-proofs-v1"),
-            limit: setting("FLORESTA_PROOF_COINS", 128, 2048),
             depth: setting("FLORESTA_PROOF_DEPTH", 64, 2048) as u32,
         }
     }
@@ -144,7 +142,7 @@ impl Journal {
         }
         let stump = Stump::deserialize(&mut buf).ok()?;
         let proof = Proof::deserialize(&mut buf).ok()?;
-        if proof.targets.len() > 2048 {
+        if proof.targets.len() > super::MAX_COINS {
             return None;
         }
         let mut coins = Vec::new();

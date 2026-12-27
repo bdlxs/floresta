@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use super::local_proofs::ProofManager;
+use super::local_proofs::Retention;
 use super::local_proofs::Snapshot;
 use super::local_proofs::Spend;
 use bitcoin::Block;
@@ -20,7 +21,7 @@ fn check(
     state: &Snapshot,
     block: &Block,
     mtp: u32,
-    limit: usize,
+    keep: &Retention,
     context: &[(u32, bitcoin::BlockHash, u32)],
 ) -> Result<(Snapshot, Spend), &'static str> {
     let params = chain.get_chain_params();
@@ -92,7 +93,7 @@ fn check(
     )
     .map_err(|_| "bad-block-transactions")?;
     let next = state
-        .advance(block, &spend.proof, &spend.hashes, limit)
+        .advance(block, &spend.proof, &spend.hashes, keep)
         .ok_or("accumulator")?;
     Ok((next, spend))
 }
@@ -133,7 +134,7 @@ pub(super) fn append(
         let mtp = chain
             .get_mtp_by_height(manager.current.height)
             .map_err(|_| "chain-read")?;
-        let (next, spend) = check(chain, &manager.current, &block, mtp, manager.limit(), &[])?;
+        let (next, spend) = check(chain, &manager.current, &block, mtp, &manager.keep, &[])?;
         if height > manager.current.height
             && chain.get_block_hash(next.height).ok() != Some(next.tip)
         {
@@ -203,7 +204,7 @@ pub(super) fn append(
             &state,
             candidate,
             sorted[sorted.len() / 2],
-            manager.limit(),
+            &manager.keep,
             &context,
         )?;
         context.push((state.height, state.tip, sorted[sorted.len() / 2]));
@@ -245,7 +246,7 @@ pub(super) fn append(
         let mtp = chain
             .get_mtp_by_height(manager.current.height)
             .map_err(|_| "chain-read")?;
-        let (next, spend) = check(chain, &manager.current, &item, mtp, manager.limit(), &[])?;
+        let (next, spend) = check(chain, &manager.current, &item, mtp, &manager.keep, &[])?;
         manager.stage(&next, &item)?;
         connect(chain, manager, item, next, spend)?;
     }

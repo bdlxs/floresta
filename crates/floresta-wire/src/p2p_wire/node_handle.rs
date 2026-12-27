@@ -57,6 +57,8 @@ impl std::hash::Hash for LocalBlock {
 pub enum UserRequest {
     /// Select provable transactions for this parent.
     MiningTransactions(BlockHash),
+    /// Read the state of the local Utreexo proofs.
+    ProofStatus,
     /// Submit a local regtest candidate to the node event loop.
     SubmitBlock(LocalBlock),
     /// Request the [`UtreexoNodeConfig`] of the node.
@@ -133,6 +135,8 @@ pub enum UserRequest {
 pub enum NodeResponse {
     /// Ordered transactions with their verified fees in satoshis.
     MiningTransactions(Vec<(Transaction, u64)>),
+    /// State and measured coverage of the local Utreexo proofs.
+    ProofStatus(ProofStatus),
     /// Validation and persistence result.
     Submitted(Result<(), &'static str>),
     /// The [`UtreexoNodeConfig`] of the node.
@@ -198,7 +202,51 @@ pub struct NodeHandle {
     node_sender: UnboundedSender<NodeNotification>,
 }
 
+/// State of the coins we can prove ourselves, and how much of the real traffic they cover.
+///
+/// Counters start with the process. They only include blocks connected while tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProofStatus {
+    /// Whether this network tracks coins at all.
+    pub enabled: bool,
+    /// Whether tracked coins match the validated tip and accumulator.
+    pub synced: bool,
+    /// Height of the tracked state.
+    pub height: u32,
+    /// Coins we can prove now, and the maximum we keep.
+    pub coins: usize,
+    pub limit: usize,
+    /// Scripts that are evicted last.
+    pub watched_scripts: usize,
+    /// Creation height of the oldest tracked coin.
+    pub oldest_coin: Option<u32>,
+    /// Blocks seen, and those with nothing but a coinbase.
+    pub blocks: u64,
+    pub empty_blocks: u64,
+    /// Blocks with transactions whose inputs were all provable.
+    pub provable_blocks: u64,
+    /// Blocks connected without a peer proof.
+    pub local_blocks: u64,
+    /// Transactions with every input provable, out of all but coinbases.
+    pub txs: u64,
+    pub provable_txs: u64,
+    /// Provable inputs, out of those that spend an earlier block.
+    pub inputs: u64,
+    pub provable_inputs: u64,
+    /// Provable transactions the mining selection kept, when shadowing is on.
+    pub shadow_txs: u64,
+    pub shadow_selected: u64,
+    /// Local proofs refused by the accumulator or the chain. Must stay at zero.
+    pub failures: u64,
+}
+
 impl NodeHandle {
+    /// State and measured coverage of the local Utreexo proofs.
+    pub async fn proof_status(&self) -> Result<ProofStatus, RecvError> {
+        let val = self.send_request(UserRequest::ProofStatus).await?;
+        extract_variant!(ProofStatus, val);
+    }
+
     /// Select a bounded regtest package.
     pub async fn mining_transactions(
         &self,

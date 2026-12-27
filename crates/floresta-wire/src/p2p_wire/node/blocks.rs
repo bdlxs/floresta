@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use bitcoin::Block;
 use bitcoin::BlockHash;
+use bitcoin::hashes::sha256;
 use bitcoin::p2p::ServiceFlags;
 use floresta_chain::BlockValidationErrors;
 use floresta_chain::BlockchainError;
@@ -23,6 +24,8 @@ use tracing::warn;
 use super::InflightRequests;
 use super::NodeRequest;
 use super::UtreexoNode;
+use super::local_proofs::Snapshot;
+use super::local_proofs::Spend;
 use crate::block_proof::Bitmap;
 use crate::block_proof::UtreexoProof;
 use crate::node::WitnessMode;
@@ -315,8 +318,17 @@ where
         self.blocks
             .insert(block_hash, InflightBlock::new(Arc::new(block), peer));
 
-        // We only need auxiliary utreexo data if there are non-coinbase transactions
-        if txdata_len != 1 {
+        // We only need auxiliary utreexo data if there are non-coinbase transactions, and only
+        // from a peer if our own tracked coins don't already prove every input.
+        self.common.history.realign(&self.common.chain);
+        let provable = self.blocks.get(&block_hash).is_some_and(|inflight| {
+            let common = &self.common;
+            common
+                .history
+                .local_spend(&common.chain, &inflight.block)
+                .is_some()
+        });
+        if txdata_len != 1 && !provable {
             let utreexo_peer = self.send_to_fast_peer(
                 NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
                 service_flags::UTREEXO.into(),
@@ -420,18 +432,30 @@ where
 
             let next_block_hash = self.chain.get_block_hash(next_block)?;
 
+            // After a reorg, local proofs need the coins of the fork point
+            let common = &mut self.common;
+            common.history.realign(&common.chain);
+
             let Some(block) = self.blocks.get(&next_block_hash) else {
                 // If we don't have the next block, we can't process it
                 return Ok(());
             };
 
-            if block.aux_data.is_none() {
-                // If the block doesn't have a proof, we can't process it
-                return Ok(());
-            }
+            // Without a peer proof, the block must be provable from our tracked coins
+            let local = match block.aux_data {
+                Some(_) => None,
+                None => {
+                    let common = &self.common;
+                    let Some(spend) = common.history.local_spend(&common.chain, &block.block)
+                    else {
+                        return Ok(());
+                    };
+                    Some(spend)
+                }
+            };
 
             let start = Instant::now();
-            self.process_block(next_block, next_block_hash)?;
+            self.process_block(next_block, next_block_hash, local)?;
 
             let elapsed = start.elapsed().as_secs_f64();
             self.block_sync_avg.add(elapsed);
@@ -451,7 +475,14 @@ where
     ///
     /// This function will take the next block in our chain, process its proof and validate it.
     /// If everything is correct, it will connect the block to our chain.
-    fn process_block(&mut self, block_height: u32, block_hash: BlockHash) -> Result<(), WireError>
+    ///
+    /// `local` holds the proof built from our own tracked coins, if no peer sent one.
+    fn process_block(
+        &mut self,
+        block_height: u32,
+        block_hash: BlockHash,
+        local: Option<Spend>,
+    ) -> Result<(), WireError>
     where
         Chain::Error: From<UtreexoLeafError>,
     {
@@ -464,6 +495,9 @@ where
 
         let block = inflight.block;
         let peer = inflight.peer;
+        if let Some(spend) = local {
+            return self.process_block_locally(block, peer, spend);
+        }
         let (leaf_data, proof, utreexo_peer) =
             inflight.aux_data.ok_or(WireError::BlockProofNotFound)?;
 
@@ -483,20 +517,7 @@ where
             }
         };
 
-        // Peer validation remains authoritative. Never blame a peer for local
-        // checkpoint I/O failures. Restore the fork point after a header reorg.
-        let staged = if self.common.network == bitcoin::Network::Regtest {
-            if !self.common.history.current.matches(&self.common.chain) {
-                self.common.history.restore(&self.common.chain);
-            }
-            let manager = &self.common.history;
-            manager
-                .current
-                .advance(&block, &proof, &del_hashes, manager.limit())
-                .filter(|next| manager.stage(next, &block).is_ok())
-        } else {
-            None
-        };
+        let staged = self.stage_checkpoint(&block, &proof, &del_hashes);
         if let Err(err) = self.chain.connect_block(&block, proof, inputs, del_hashes) {
             return self.handle_process_block_error(
                 WireError::Blockchain(err),
@@ -506,22 +527,82 @@ where
             );
         }
 
-        if let Some(next) = staged {
-            if self.common.chain.flush().is_err()
-                || self
-                    .common
-                    .history
-                    .commit(next, block.clone(), &self.common.chain)
-                    .is_err()
-            {
-                warn!("Failed to persist peer proof checkpoint");
-            }
-            if let Ok(mut pool) = self.common.mempool.try_lock() {
+        self.finish_block(block, staged, false);
+        Ok(())
+    }
+
+    /// Connects a block with a proof made from our own tracked coins.
+    ///
+    /// The chain validates it exactly like a peer proof. If that fails, no peer is blamed for
+    /// our proof: we drop the tracked coins and let a Utreexo peer decide.
+    fn process_block_locally(
+        &mut self,
+        block: Arc<Block>,
+        peer: PeerId,
+        spend: Spend,
+    ) -> Result<(), WireError> {
+        let staged = self.stage_checkpoint(&block, &spend.proof, &spend.hashes);
+        if let Err(err) = self
+            .chain
+            .connect_block(&block, spend.proof, spend.inputs, spend.hashes)
+        {
+            let hash = block.block_hash();
+            warn!("Block {hash} failed with a local proof, asking a peer instead: {err:?}");
+            let common = &mut self.common;
+            common.history.forget(&common.chain);
+            common.history.local_failure();
+            self.blocks.insert(hash, InflightBlock::new(block, peer));
+            return Ok(());
+        }
+
+        self.finish_block(block, staged, true);
+        Ok(())
+    }
+
+    /// Computes and journals the tracked coins that follow this block, before connecting it.
+    ///
+    /// Block validation remains authoritative. Never blame a peer for local checkpoint I/O
+    /// failures. Restores the fork point after a header reorg.
+    fn stage_checkpoint(
+        &mut self,
+        block: &Block,
+        proof: &Proof,
+        del_hashes: &[sha256::Hash],
+    ) -> Option<Snapshot> {
+        let common = &mut self.common;
+        if !common.history.tracks(&common.chain) {
+            return None;
+        }
+        common.history.realign(&common.chain);
+        common.history.observe(&common.chain, block);
+        let manager = &common.history;
+        manager
+            .current
+            .advance(block, proof, del_hashes, &manager.keep)
+            .filter(|next| manager.stage(next, block).is_ok())
+    }
+
+    /// Publishes the staged checkpoint once the chain has accepted its block.
+    fn finish_block(&mut self, block: Arc<Block>, staged: Option<Snapshot>, local: bool) {
+        let common = &mut self.common;
+        if common.history.tracks(&common.chain) {
+            if let Ok(mut pool) = common.mempool.try_lock() {
                 pool.consume_block(&block);
             }
         }
+        if let Some(next) = staged {
+            // Regtest pairs every checkpoint with a chain flush. Elsewhere the chain flushes on
+            // its own once synced, and older checkpoints cover a chain that restarts behind.
+            let flushed =
+                common.network != bitcoin::Network::Regtest || common.chain.flush().is_ok();
+            if !flushed || common.history.commit(next, block, &common.chain).is_err() {
+                warn!("Failed to persist proof checkpoint");
+            }
+        }
+        if local {
+            common.history.local_block();
+        }
         self.last_tip_update = Instant::now();
-        Ok(())
     }
 
     /// Handles an error raised while processing a block, either by [`proof_util::process_proof`]

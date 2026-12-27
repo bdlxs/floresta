@@ -118,6 +118,7 @@ async fn handle_json_rpc_request(
         // Blockchain
         RpcMethods::GetBlockTemplate => state.block_template(&params).await,
         RpcMethods::SubmitBlock => state.submit_block(&params).await,
+        RpcMethods::GetUtreexoProofStatus => state.utreexo_proof_status().await,
         RpcMethods::GetRawMempool => {
             if get_optional(&params, 0, "verbose")?.unwrap_or(false)
                 || get_optional(&params, 1, "mempool_sequence")?.unwrap_or(false)
