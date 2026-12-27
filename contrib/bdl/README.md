@@ -1,6 +1,13 @@
 # BDL MultiPool et Floresta v0.10.0
 
-## Décision
+## Phase 2
+
+Le [moteur natif regtest](PHASE2.md) ajoute getblocktemplate, submitblock,
+la sélection bornée avec preuves et un lanceur BDL indépendant de bitcoind.
+Les résultats ci-dessous décrivent le commit historique fe64618.
+La décision pour la production reste inchangée.
+
+## Décision de la phase 1
 
 Conserver les deux serveurs Stratum sur bdl-btc.service et le serveur
 fusionné également sur bdl-nmc.service. Floresta peut contrôler la chaîne BTC

@@ -37,6 +37,16 @@ use crate::node_interface::NetworkMethods;
 use crate::node_interface::NodeConfigMethods;
 use crate::node_interface::PeerInfo;
 
+/// Shared block for the request queue. Equal blocks always have equal headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBlock(pub std::sync::Arc<Block>);
+
+impl std::hash::Hash for LocalBlock {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.header.hash(state);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 /// A request that can be made to the node.
 ///
@@ -45,6 +55,10 @@ use crate::node_interface::PeerInfo;
 /// all the possible requests that can be made to the node as well as the data that needs to be
 /// sent along with the request.
 pub enum UserRequest {
+    /// Select provable transactions for this parent.
+    MiningTransactions(BlockHash),
+    /// Submit a local regtest candidate to the node event loop.
+    SubmitBlock(LocalBlock),
     /// Request the [`UtreexoNodeConfig`] of the node.
     Config,
 
@@ -117,6 +131,10 @@ pub enum UserRequest {
 /// When the user makes a request to the node, the node will respond with some data. This enum
 /// represents all the possible responses that the node can send back to the user.
 pub enum NodeResponse {
+    /// Ordered transactions with their verified fees in satoshis.
+    MiningTransactions(Vec<(Transaction, u64)>),
+    /// Validation and persistence result.
+    Submitted(Result<(), &'static str>),
     /// The [`UtreexoNodeConfig`] of the node.
     Config(UtreexoNodeConfig),
 
@@ -180,6 +198,25 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
+    /// Select a bounded regtest package.
+    pub async fn mining_transactions(
+        &self,
+        parent: BlockHash,
+    ) -> Result<Vec<(Transaction, u64)>, RecvError> {
+        let val = self
+            .send_request(UserRequest::MiningTransactions(parent))
+            .await?;
+        extract_variant!(MiningTransactions, val);
+    }
+
+    /// Wait for local validation, not just queue admission.
+    pub async fn submit_block(&self, block: Block) -> Result<Result<(), &'static str>, RecvError> {
+        let val = self
+            .send_request(UserRequest::SubmitBlock(LocalBlock(block.into())))
+            .await?;
+        extract_variant!(Submitted, val);
+    }
+
     pub fn new(node_sender: UnboundedSender<NodeNotification>) -> Self {
         Self { node_sender }
     }

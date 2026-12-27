@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use bitcoin::Block;
+use bitcoin::Network;
+use bitcoin::WitnessMerkleNode;
+use bitcoin::Wtxid;
+use bitcoin::consensus::deserialize;
+use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::hashes::Hash;
+use bitcoin::hashes::hex::FromHex;
+use floresta_chain::extensions::HeaderExt;
+use floresta_chain::pruned_utreexo::consensus::Consensus;
+use serde_json::Value;
+use serde_json::json;
+
+use super::request::arg_parser::get_at;
+use super::res::jsonrpc_interface::JsonRpcError as Error;
+use super::server::RpcChain;
+use super::server::RpcImpl;
+
+impl<C: RpcChain> RpcImpl<C> {
+    pub(super) async fn block_template(&self, params: &Value) -> Result<Value, Error> {
+        if self.network != Network::Regtest {
+            return Err(Error::MethodNotFound);
+        }
+        let options: Value = get_at(params, 0, "template_request")?;
+        if options.get("mode").is_some_and(|m| m != "template")
+            || options.get("longpollid").is_some()
+            || !options["rules"]
+                .as_array()
+                .is_some_and(|rules| rules.iter().any(|r| r == "segwit"))
+        {
+            return Err(Error::InvalidParameterStructure(
+                "Expected regtest template with segwit".into(),
+            ));
+        }
+        let chain = &self.chain;
+        let (index, prev) = chain.get_best_block().map_err(|_| Error::Chain)?;
+        let height = index.checked_add(1).ok_or(Error::Chain)?;
+        let header = chain.get_block_header(&prev).map_err(|_| Error::Chain)?;
+        let mintime = chain
+            .get_mtp_by_height(index)
+            .map_err(|_| Error::Chain)?
+            .checked_add(1)
+            .ok_or(Error::InvalidSystemTime)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::InvalidSystemTime)?
+            .as_secs();
+        if u64::from(mintime) > now + 7200
+            || chain.get_validation_index().map_err(|_| Error::Chain)? != index
+            || chain.get_best_block().map_err(|_| Error::Chain)? != (index, prev)
+        {
+            return Err(Error::Node("No validated regtest tip available".into()));
+        }
+        let consensus = Consensus {
+            parameters: chain.get_chain_params(),
+        };
+        let package = self
+            .node
+            .mining_transactions(prev)
+            .await
+            .map_err(|e| Error::Node(e.to_string()))?;
+        if chain.get_best_block().map_err(|_| Error::Chain)? != (index, prev) {
+            return Err(Error::Node("Parent changed during selection".into()));
+        }
+        let mut positions = std::collections::HashMap::new();
+        let mut reward = consensus.get_subsidy(height).to_sat();
+        let mut transactions = Vec::new();
+        for (tx, fee) in &package {
+            let txid = tx.compute_txid();
+            let depends: std::collections::BTreeSet<usize> = tx
+                .input
+                .iter()
+                .filter_map(|i| positions.get(&i.previous_output.txid).copied())
+                .collect();
+            transactions.push(
+                json!({"data": serialize_hex(tx), "txid": txid, "hash": tx.compute_wtxid(),
+                "fee": fee, "depends": depends, "weight": tx.weight().to_wu()}),
+            );
+            positions.insert(txid, transactions.len());
+            reward = reward.checked_add(*fee).ok_or(Error::Chain)?;
+        }
+        let leaves = std::iter::once(Wtxid::all_zeros().to_raw_hash()).chain(
+            package
+                .iter()
+                .map(|(tx, _)| tx.compute_wtxid().to_raw_hash()),
+        );
+        let root = WitnessMerkleNode::from_raw_hash(
+            bitcoin::merkle_tree::calculate_root(leaves).ok_or(Error::Chain)?,
+        );
+        let commitment = Block::compute_witness_commitment(&root, &[0; 32]);
+        Ok(json!({
+            "version": 0x20000000, "previousblockhash": prev, "height": height,
+            "bits": header.get_bits_hex(), "target": header.get_target_hex(),
+            "mintime": mintime, "curtime": now.max(u64::from(mintime)),
+            "transactions": transactions, "coinbaseaux": {}, "coinbasevalue": reward,
+            "rules": ["csv", "!segwit", "taproot"], "vbavailable": {}, "vbrequired": 0,
+            "mutable": ["time"], "noncerange": "00000000ffffffff",
+            "weightlimit": 4000000, "sigoplimit": 80000, "sizelimit": 4000000,
+            "default_witness_commitment": format!("6a24aa21a9ed{}", serialize_hex(&commitment.to_byte_array()))
+        }))
+    }
+
+    pub(super) async fn submit_block(&self, params: &Value) -> Result<Value, Error> {
+        if self.network != Network::Regtest {
+            return Err(Error::MethodNotFound);
+        }
+        let hex: String = get_at(params, 0, "hexdata")?;
+        let raw = Vec::from_hex(&hex).map_err(|_| Error::InvalidHex)?;
+        let block = deserialize(&raw).map_err(|e| Error::Decode(e.to_string()))?;
+        match self
+            .node
+            .submit_block(block)
+            .await
+            .map_err(|e| Error::Node(e.to_string()))?
+        {
+            Ok(()) => Ok(Value::Null),
+            Err(reason) => Ok(json!(reason)),
+        }
+    }
+}

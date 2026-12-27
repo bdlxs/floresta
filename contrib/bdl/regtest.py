@@ -99,13 +99,16 @@ def observer(binary, core, extended):
                 conn.request("POST", "/", json.dumps(dict(id=1, method="getblockcount", params=[])))
                 assert conn.getresponse().status == 401
                 conn.close()
-                for method in ["getblocktemplate", "submitblock"]:
-                    try:
-                        call(method)
-                    except RpcError as exc:
-                        assert exc.args == (-32601,)
-                        continue
-                    raise AssertionError(method)
+                if not extended:
+                    for method in ["getblocktemplate", "submitblock"]:
+                        try:
+                            call(method)
+                        except RpcError as exc:
+                            assert exc.args == (-32601,)
+                            continue
+                        raise AssertionError(method)
+                else:
+                    assert call("getblocktemplate", {"rules": ["segwit"]})["height"] == 1
                 if extended:
                     addr = core.request("getnewaddress", [])
                     expected = core.request("validateaddress", [addr])
@@ -120,6 +123,7 @@ def observer(binary, core, extended):
                     raw = core.request("getrawtransaction", [txid])
                     assert call("sendrawtransaction", raw) == txid
                     assert call("getrawmempool", False, False) == [txid]
+                    assert call("getblocktemplate", {"rules": ["segwit"]})["transactions"] == []
                     try:
                         call("getrawmempool", True)
                     except RpcError as exc:

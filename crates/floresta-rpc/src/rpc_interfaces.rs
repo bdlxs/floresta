@@ -240,6 +240,8 @@ pub enum RpcMethods {
     GetTxOutProof,
     GetRoots,
     GetBlockHeader,
+    GetBlockTemplate,
+    SubmitBlock,
     GetRawMempool,
     ValidateAddress,
 

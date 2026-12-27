@@ -17,6 +17,7 @@ pub mod server;
 // endpoint impls
 mod blockchain;
 mod control;
+mod mining;
 mod network;
 mod raw_transaction;
 mod wallet;

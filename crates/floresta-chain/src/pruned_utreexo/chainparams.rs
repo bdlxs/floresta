@@ -113,6 +113,29 @@ pub struct AssumeUtreexoValue {
 }
 
 impl ChainParams {
+    /// Mining must fail closed when script verification is unavailable.
+    pub fn mining_script_flags(&self, height: u32, hash: BlockHash) -> Option<u32> {
+        #[cfg(feature = "bitcoinkernel")]
+        {
+            // The library regtest schedule still has historical activation
+            // heights. Require modern default regtest rules on local candidates
+            // even before those heights, without changing peer validation.
+            if self.network != Network::Regtest {
+                return None;
+            }
+            Some(
+                self.get_validation_flags(height, hash)
+                    | bitcoinkernel::VERIFY_CHECKLOCKTIMEVERIFY
+                    | bitcoinkernel::VERIFY_DERSIG,
+            )
+        }
+        #[cfg(not(feature = "bitcoinkernel"))]
+        {
+            let _ = (height, hash);
+            None
+        }
+    }
+
     /// This method is called when Assume Utreexo is set to true. It means that the user will accept the hardcoded utreexo state for the specified block, if it is found in the best chain. We can then sync rapidly from this state.
     pub fn get_assume_utreexo(network: Network) -> AssumeUtreexoValue {
         let genesis = genesis_block(Params::new(network));

@@ -107,6 +107,38 @@ where
                 return;
             }
 
+            UserRequest::MiningTransactions(parent) => {
+                let pool = {
+                    let mempool = self.mempool.lock().await;
+                    mempool
+                        .list_mempool()
+                        .into_iter()
+                        .take(64)
+                        .filter_map(|id| mempool.get_from_mempool(id))
+                        .filter(|tx| tx.weight().to_wu() <= 60_000)
+                        .cloned()
+                        .collect()
+                };
+                let package = self
+                    .common
+                    .history
+                    .select(&self.chain, parent, pool)
+                    .unwrap_or_default();
+                let _ = responder.send(NodeResponse::MiningTransactions(package));
+                return;
+            }
+            UserRequest::SubmitBlock(block) => {
+                let result = super::mining::append(&self.chain, &block.0, &self.common.history);
+                if result.is_ok() {
+                    self.common
+                        .history
+                        .record(block.0.clone(), &self.common.chain);
+                    self.mempool.lock().await.consume_block(&block.0);
+                    self.broadcast_to_peers(NodeRequest::AnnounceBlock(block));
+                }
+                let _ = responder.send(NodeResponse::Submitted(result));
+                return;
+            }
             UserRequest::ListMempool => {
                 let ids = self.mempool.lock().await.list_mempool();
                 let _ = responder.send(NodeResponse::ListMempool(ids));

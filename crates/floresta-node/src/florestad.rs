@@ -896,7 +896,13 @@ impl Florestad {
         network: Network,
         assume_valid: AssumeValidArg,
     ) -> Result<ChainState<ChainStore>, FlorestadError> {
-        let chain_store_config = FlatChainStoreConfig::new(datadir.as_ref().join("chaindata"));
+        let mut chain_store_config = FlatChainStoreConfig::new(datadir.as_ref().join("chaindata"));
+        // Existing stores use their persisted capacities. Keep fresh regtest
+        // mappings small while leaving space for fork entries in the index.
+        if network == Network::Regtest {
+            chain_store_config.headers_file_size = Some(262_144);
+            chain_store_config.block_index_size = Some(524_288);
+        }
 
         let chain_store = ChainStore::new(chain_store_config)
             .map_err(|e| FlorestadError::CouldNotLoadFlatChainStore(e.into()))?;

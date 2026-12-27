@@ -803,7 +803,7 @@ impl Consensus {
     ///
     /// Mirrors Bitcoin Core's IsFinalTx:
     /// <https://github.com/bitcoin/bitcoin/blob/v31.0/src/consensus/tx_verify.cpp#L17-L37>
-    fn is_final_transaction(
+    pub fn is_final_transaction(
         transaction: &Transaction,
         height: u32,
         lock_time_cutoff: LockTimeCutoff,

@@ -7,6 +7,8 @@
 mod blocks;
 pub mod chain_selector_ctx;
 mod conn;
+mod local_proofs;
+mod mining;
 mod peer_man;
 pub mod running_ctx;
 pub mod swift_sync_ctx;
@@ -94,6 +96,8 @@ pub enum WitnessMode {
 #[derive(Debug, Clone, PartialEq, Hash)]
 /// Sent from node to peers, usually to request something
 pub enum NodeRequest {
+    /// Announce a fully validated local regtest block.
+    AnnounceBlock(crate::node_handle::LocalBlock),
     /// Request the full block data for one or more blocks
     GetBlock(Vec<BlockHash>, WitnessMode),
 
@@ -332,6 +336,7 @@ impl LocalPeerView {
 
 pub struct NodeCommon<Chain: ChainBackend> {
     // 1. Core Blockchain and Transient Data
+    history: local_proofs::History,
     pub(crate) chain: Chain,
     pub(crate) blocks: HashMap<BlockHash, InflightBlock>,
     pub(crate) mempool: Arc<tokio::sync::Mutex<dyn MempoolBase>>,
@@ -445,6 +450,7 @@ where
 
         Ok(Self {
             common: NodeCommon {
+                history: local_proofs::History::default(),
                 last_dns_seed_call: Instant::now(),
                 startup_time: Instant::now(),
                 // The last 1k blocks account for 50% of the EMA weight, the last 2k for 75%, etc.
