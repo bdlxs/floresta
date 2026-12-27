@@ -695,6 +695,8 @@ where
 
                     PeerMessages::NewBlock(block) => {
                         debug!("We got an inv with block {block} requesting it");
+                        self.request_announced_proof(block, peer)?;
+
                         // This shouldn't happen under normal operation, but prevents worse-case
                         // scenarios.
                         if self.context.last_invs.len() >= MAX_LAST_INVS {
@@ -751,6 +753,9 @@ where
                             headers.len()
                         );
                         self.inflight.remove(&InflightRequests::Headers);
+                        if let Some(header) = headers.last() {
+                            self.request_announced_proof(header.block_hash(), peer)?;
+                        }
 
                         let peer_info = self.peers.get(&peer).cloned().expect("Peer not found");
                         let is_extra = matches!(peer_info.kind, ConnectionKind::Extra);

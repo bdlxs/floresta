@@ -1,0 +1,33 @@
+[Unit]
+Description=BDL local signet node with the full Utreexo forest
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+UMask=0077
+StateDirectory=bdl-utreexod-signet
+StateDirectoryMode=0700
+# With pruning, utreexod 0.6.0 ignores proof requests for its last 288 blocks.
+ExecStart=%h/.local/lib/bdl-utreexod/utreexod --signet --utreexoproofindex --noassumeutreexo --prune=0 --v2transport --nobdkwallet --norpc --noonion --blocksonly --maxpeers=16 --listen=127.0.0.1:38335 --utxocachemaxsize=250 --utreexoproofindexmaxmemory=250 --configfile=/dev/null --datadir=%S/bdl-utreexod-signet/data --logdir=%S/bdl-utreexod-signet/logs
+Restart=on-failure
+RestartSec=60
+KillSignal=SIGINT
+TimeoutStopSec=600
+# Third party binary: it only sees its own files.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+BindReadOnlyPaths=%h/.local/lib/bdl-utreexod
+BindPaths=%S/bdl-utreexod-signet
+Environment=GOMEMLIMIT=1100MiB
+Nice=15
+CPUQuota=80%
+IOWeight=10
+MemoryHigh=1300M
+MemoryMax=1600M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

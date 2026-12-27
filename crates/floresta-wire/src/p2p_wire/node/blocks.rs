@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use bitcoin::Block;
@@ -37,6 +38,9 @@ use crate::p2p_wire::error::WireError;
 
 /// The leaf data, utreexo proof and the peer that sent them.
 type UtreexoData = (Vec<CompactLeafData>, Proof, PeerId);
+
+/// How long a manually added peer has to send a proof before we ask again.
+const MANUAL_PROOF_RETRY: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 /// A block that is currently being downloaded or pending processing
@@ -343,6 +347,42 @@ where
         Ok(())
     }
 
+    /// Asks a utreexo peer that just announced a block for its proof, if we still need it.
+    ///
+    /// We often get the block from another peer first. Peers silently ignore requests for blocks
+    /// they don't have yet, and we would only ask again after a timeout.
+    pub(crate) fn request_announced_proof(
+        &mut self,
+        block_hash: BlockHash,
+        peer: PeerId,
+    ) -> Result<(), WireError> {
+        let needs_proof = self
+            .blocks
+            .get(&block_hash)
+            .is_some_and(|pending| pending.aux_data.is_none() && pending.block.txdata.len() > 1);
+        let has_proofs = self
+            .peers
+            .get(&peer)
+            .is_some_and(|peer| peer.services.has(service_flags::UTREEXO.into()));
+        // Leave a request to another peer alone, it may be about to answer
+        let request = InflightRequests::UtreexoProof(block_hash);
+        let asked_another = self
+            .inflight
+            .get(&request)
+            .is_some_and(|(asked, _)| *asked != peer);
+        if !needs_proof || !has_proofs || asked_another {
+            return Ok(());
+        }
+
+        self.send_to_peer(
+            peer,
+            NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
+        )?;
+        self.inflight.insert(request, (peer, Instant::now()));
+
+        Ok(())
+    }
+
     pub(crate) fn attach_proof(
         &mut self,
         uproof: UtreexoProof,
@@ -353,6 +393,11 @@ where
             .remove(&InflightRequests::UtreexoProof(uproof.block_hash));
 
         let Some(block) = self.blocks.get_mut(&uproof.block_hash) else {
+            // We may ask twice, see `request_announced_proof`. The second answer is no offense.
+            if self.chain.get_block_header(&uproof.block_hash).is_ok() {
+                return Ok(());
+            }
+
             warn!(
                 "Received utreexo proof for block {}, but we don't have it",
                 uproof.block_hash
@@ -390,14 +435,15 @@ where
                     return None;
                 }
 
-                if !self
-                    .inflight
-                    .contains_key(&InflightRequests::UtreexoProof(*hash))
-                {
+                let request = InflightRequests::UtreexoProof(*hash);
+                let Some((peer, time)) = self.inflight.get(&request) else {
                     return Some(*hash);
-                }
+                };
 
-                None
+                // Manual peers survive timeouts, so there is no point in waiting for one. A local
+                // bridge ignores us while it catches up, then answers right away.
+                let manual = self.peers.get(peer).is_some_and(|p| p.kind.is_manual());
+                (manual && time.elapsed() >= MANUAL_PROOF_RETRY).then_some(*hash)
             })
             .collect::<Vec<_>>();
 
@@ -930,6 +976,80 @@ mod tests {
     /// checks, and counts as ready to process when wrapped in an [`InflightBlock`].
     fn dummy_block() -> Arc<Block> {
         Arc::new(synthetic_block(BlockDefect::None))
+    }
+
+    #[test]
+    fn test_announcement_repeats_an_ignored_proof_request() {
+        let mut setup = setup_test_with_validation_index(0);
+        let mut block = (*dummy_block()).clone();
+        block.txdata.push(block.txdata[0].clone());
+        let hash = block.block_hash();
+        let request = InflightRequests::UtreexoProof(hash);
+        let node = &mut setup.node;
+        node.blocks
+            .insert(hash, InflightBlock::new(Arc::new(block), BLOCK_PEER));
+
+        let mut asked = |node: &mut MockNode, peer: PeerId| {
+            node.request_announced_proof(hash, peer).unwrap();
+            let rx = &mut setup._peer_rxs[peer as usize];
+            matches!(rx.try_recv(), Ok(NodeRequest::GetBlockProof((asked, ..))) if asked == hash)
+        };
+
+        // Neither peer serves proofs yet
+        assert!(!asked(node, BLOCK_PEER));
+        assert!(!asked(node, UTREEXO_PEER));
+        node.peers.get_mut(&UTREEXO_PEER).unwrap().services = service_flags::UTREEXO.into();
+        assert!(!asked(node, BLOCK_PEER));
+
+        // The peer ignored our first request, then announced the block
+        node.inflight
+            .insert(request.clone(), (UTREEXO_PEER, Instant::now()));
+        assert!(asked(node, UTREEXO_PEER));
+
+        // Another peer is already working on it
+        node.inflight
+            .insert(request.clone(), (BLOCK_PEER, Instant::now()));
+        assert!(!asked(node, UTREEXO_PEER));
+
+        // We already have the proof
+        node.inflight.remove(&request);
+        node.blocks.get_mut(&hash).unwrap().add_utreexo_data(
+            Vec::new(),
+            Proof::default(),
+            UTREEXO_PEER,
+        );
+        assert!(!asked(node, UTREEXO_PEER));
+    }
+
+    #[test]
+    fn test_only_manual_peers_are_asked_again_for_a_proof() {
+        let mut setup = setup_test_with_validation_index(0);
+        let mut block = (*dummy_block()).clone();
+        block.txdata.push(block.txdata[0].clone());
+        let hash = block.block_hash();
+        let node = &mut setup.node;
+        node.blocks
+            .insert(hash, InflightBlock::new(Arc::new(block), BLOCK_PEER));
+        node.peer_by_service
+            .insert(service_flags::UTREEXO.into(), vec![UTREEXO_PEER]);
+        let peer = node.peers.get_mut(&UTREEXO_PEER).unwrap();
+        peer.services = service_flags::UTREEXO.into();
+        peer.message_times.add(1.0);
+
+        let mut asked = |node: &mut MockNode, age: Duration, kind: ConnectionKind| {
+            node.peers.get_mut(&UTREEXO_PEER).unwrap().kind = kind;
+            node.inflight.insert(
+                InflightRequests::UtreexoProof(hash),
+                (UTREEXO_PEER, Instant::now() - age),
+            );
+            node.ask_for_missed_proofs().unwrap();
+            setup._peer_rxs[UTREEXO_PEER as usize].try_recv().is_ok()
+        };
+
+        let regular = ConnectionKind::OutboundFullRelay(service_flags::UTREEXO.into());
+        assert!(!asked(node, Duration::ZERO, ConnectionKind::Manual));
+        assert!(asked(node, MANUAL_PROOF_RETRY, ConnectionKind::Manual));
+        assert!(!asked(node, MANUAL_PROOF_RETRY, regular));
     }
 
     fn assert_peer_state(node: &MockNode, peer: PeerId, state: PeerStatus) {

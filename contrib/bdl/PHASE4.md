@@ -81,6 +81,20 @@ Une réorganisation réelle d’un bloc a eu lieu pendant l’observation. Le pr
 
 Les transactions prouvables ont toutes passé la sélection minière, scripts compris. Aucun échec de preuve locale.
 
+## Pont local avec la forêt complète
+
+`utreexod` 0.6.0 valide la chaîne depuis le bloc de genèse, conserve la forêt Utreexo entière et sert les preuves à Floresta. L’archive officielle correspond à l’empreinte de son manifeste, publié sans signature. `bdl-utreexod-signet.service` le lance sans accès au dossier personnel, en écoute locale seulement et sans RPC.
+
+- Désactiver l’élagage. Lorsqu’il est actif, cette version ignore les demandes de preuve des 288 derniers blocs, par une comparaison inversée dans `server.go`.
+- Sur regtest seulement, cette version efface ses blocs à chaque démarrage mais garde la forêt, qui devient fausse. Le banc repart d’un répertoire vide. Floresta a rejeté les preuves invalides produites dans ce cas. La reprise depuis le disque reste à vérifier sur signet.
+- Un pont ignore sans réponse les demandes reçues avant qu’il ait le bloc. Floresta redemande la preuve dès que le pont annonce le bloc, et toutes les 10 secondes à un pair configuré à la main. Les autres pairs gardent le délai de 2 minutes.
+
+```sh
+python3 -EBu contrib/bdl/bridge.py target/release/florestad CHEMIN_DE_UTREEXOD
+```
+
+Banc réussi le 27 décembre 2026 : quatre blocs dépensant des pièces non suivies, tous prouvés par le pont, réorganisation P2P de 3 blocs, bloc laissé en attente sans le pont, puis validé 16,0 s après l’arrivée d’un nouveau pont. 33 tests réseau ciblés réussis.
+
 ## Limites et suite
 
 - Les entrées anciennes imposent un pair Utreexo pour presque tous les blocs publics. Agrandir la fenêtre améliore la sélection de transactions, pas l’autonomie de validation. Pour se passer de pairs tiers, il faut un nœud local qui conserve la forêt complète et serve les preuves.

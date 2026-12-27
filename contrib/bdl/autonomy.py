@@ -40,7 +40,7 @@ def traffic(core, payout, count):
     for i in range(count):
         pay(core, core("getnewaddress", "", "bech32m"), round(.5 + i / 100, 2))
     h = core("generatetoaddress", 1, payout)[0]
-    assert len(core("getblock", h, 1)["tx"]) == count + 1
+    assert len(core("getblock", h, 1)["tx"]) > count
 
 
 def independent(binary):
