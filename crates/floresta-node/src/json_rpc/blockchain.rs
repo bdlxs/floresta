@@ -573,7 +573,6 @@ impl<Blockchain: RpcChain> BlockchainRpc for RpcImpl<Blockchain> {
     // getmempooldescendants
     // getmempoolentry
     // getmempoolinfo
-    // getrawmempool
 
     /// gettxout: returns details about an unspent transaction output.
     async fn get_tx_out(

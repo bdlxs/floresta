@@ -56,7 +56,10 @@ pub enum UserRequest {
     /// Get the Utreexo proof and LeafData for a block by its hash.
     UtreexoProof(BlockHash),
 
-    /// Get an unconfirmed transaction from the mempool by its ID.
+    /// List local relay transaction IDs.
+    ListMempool,
+
+    /// Request a transaction from peers.
     MempoolTransaction(Txid),
 
     /// Return information about all connected peers.
@@ -123,7 +126,10 @@ pub enum NodeResponse {
     /// A response containing a Utreexo proof, if we could fetch it.
     UtreexoProof(Option<Proof>),
 
-    /// A response containing a transaction from the mempool, if we could fetch it.
+    /// Local relay transaction IDs.
+    ListMempool(Vec<Txid>),
+
+    /// Transaction returned by a peer.
     MempoolTransaction(Option<Transaction>),
 
     /// A response containing a list of peer information.
@@ -176,6 +182,12 @@ pub struct NodeHandle {
 impl NodeHandle {
     pub fn new(node_sender: UnboundedSender<NodeNotification>) -> Self {
         Self { node_sender }
+    }
+
+    /// Snapshot of local relay transactions, without any mining eligibility guarantee.
+    pub async fn list_mempool(&self) -> Result<Vec<Txid>, RecvError> {
+        let val = self.send_request(UserRequest::ListMempool).await?;
+        extract_variant!(ListMempool, val);
     }
 
     /// Sends a request to the node.

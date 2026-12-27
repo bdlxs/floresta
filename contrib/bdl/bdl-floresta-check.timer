@@ -1,0 +1,10 @@
+[Unit]
+Description=Monitor Floresta alongside Bitcoin Core
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

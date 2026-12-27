@@ -116,6 +116,25 @@ async fn handle_json_rpc_request(
 
     match method {
         // Blockchain
+        RpcMethods::GetRawMempool => {
+            if get_optional(&params, 0, "verbose")?.unwrap_or(false)
+                || get_optional(&params, 1, "mempool_sequence")?.unwrap_or(false)
+            {
+                return Err(JsonRpcError::InvalidParameterStructure(
+                    "Only non-verbose snapshots without sequence are supported".into(),
+                ));
+            }
+            let ids = state
+                .node
+                .list_mempool()
+                .await
+                .map_err(|e| JsonRpcError::Node(e.to_string()))?;
+            Ok(json!(ids))
+        }
+        RpcMethods::ValidateAddress => {
+            let address: String = get_at(&params, 0, "address")?;
+            Ok(validate_address(&address, state.network))
+        }
         RpcMethods::FindTxOut => {
             let txid = get_at(&params, 0, "txid")?;
             let vout = get_at(&params, 1, "vout")?;
@@ -516,9 +535,37 @@ fn try_parse_and_format_signature(signature_bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// Core-compatible payout fields. No wallet or chain lookup is required.
+fn validate_address(input: &str, network: Network) -> Value {
+    let Ok(address) = bitcoin::Address::from_str(input).and_then(|a| a.require_network(network))
+    else {
+        return json!({"isvalid": false});
+    };
+    json!({
+        "isvalid": true,
+        "address": address.to_string(),
+        "scriptPubKey": address.script_pubkey().to_hex_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payout_address_checks_network_and_script() {
+        let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        assert_eq!(
+            validate_address(address, Network::Bitcoin)["scriptPubKey"],
+            "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac"
+        );
+        for input in [address, "invalid"] {
+            assert_eq!(
+                validate_address(input, Network::Regtest),
+                json!({"isvalid": false})
+            );
+        }
+    }
 
     #[test]
     fn test_converter_script_into_asm_not_attempt_sighash_decode() {

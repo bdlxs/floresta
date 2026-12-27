@@ -107,6 +107,12 @@ where
                 return;
             }
 
+            UserRequest::ListMempool => {
+                let ids = self.mempool.lock().await.list_mempool();
+                let _ = responder.send(NodeResponse::ListMempool(ids));
+                return;
+            }
+
             UserRequest::GetConnectionCount => {
                 let count = self.connected_peers();
                 // TODO(#1449): replace with `try_and_debug!` once floresta-common is bumped

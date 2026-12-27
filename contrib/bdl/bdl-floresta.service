@@ -1,0 +1,28 @@
+[Unit]
+Description=BDL Floresta independent Bitcoin observer
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=bdl-floresta
+RuntimeDirectoryMode=0700
+StateDirectory=bdl-floresta
+StateDirectoryMode=0700
+ExecStart=%h/.local/lib/bdl-floresta/florestad --network bitcoin --data-dir %S/bdl-floresta --rpc-address 127.0.0.1:38332 --rpc-cookie-file %t/bdl-floresta/cookie --no-cfilters --disable-electrum --no-log-file --no-assume-utreexo --assume-valid 0
+Restart=on-failure
+RestartSec=45
+KillSignal=SIGINT
+TimeoutStopSec=180
+NoNewPrivileges=yes
+Nice=15
+CPUWeight=10
+CPUQuota=50%
+IOWeight=10
+MemoryHigh=1536M
+MemoryMax=2560M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

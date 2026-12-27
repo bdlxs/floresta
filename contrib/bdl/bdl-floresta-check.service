@@ -1,0 +1,9 @@
+[Unit]
+Description=Compare BDL Bitcoin and Floresta validated tips
+After=bdl-floresta.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B %h/.local/lib/bdl-floresta/check.py
+TimeoutStartSec=45
+NoNewPrivileges=yes
