@@ -66,8 +66,9 @@ des blocs reçus par Core en P2P seulement, puis réorganise et redémarre. Le
 deuxième tire des opérations au hasard et fait valider chaque modèle par Core.
 Le troisième fait de même sans pont, avec des arrêts brutaux, et compare
 l'empreinte des pièces à celle de Core. Le dernier compare les frais des
-modèles à ceux des blocs réels du mainnet. `miner_trial.py`, pour de vrais
-mineurs sur des modèles à blanc, n'a pas encore été essayé.
+modèles à ceux des blocs réels du mainnet. `miner_trial.py` sert des
+modèles à blanc à de vrais mineurs, et `miner_probe.py` le vérifie avec un
+petit mineur logiciel. Aucune vraie machine ne l'a encore utilisé.
 
 ## Limites
 

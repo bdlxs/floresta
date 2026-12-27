@@ -44,6 +44,13 @@ class DryRun(Core):
         raise ValueError("submitblock must stay unavailable")
 
 
+class Difficulty(float):
+    """The pool only takes integers. A slow test miner needs less than one."""
+
+    def __rfloordiv__(self, target):
+        return (target << 32) // round(self * 2**32)
+
+
 class Tap:
     """Counts the answers of the pool to one miner, without changing them."""
 
@@ -87,7 +94,7 @@ async def main():
     parser.add_argument("--address", required=True, help="fee address, never paid in a dry run")
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3335)
-    parser.add_argument("--difficulty", type=int, default=2048)
+    parser.add_argument("--difficulty", type=Difficulty, default=2048)
     args = parser.parse_args()
     core = DryRun(args.rpc, args.cookie, "BTC", "main")
     await core.check()
