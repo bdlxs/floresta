@@ -54,11 +54,15 @@ blocs 74 %.
 
 ## Pool Bitcoin
 
-`btc_pool.py` sert les mineurs en solo, sur la boucle locale. Un bloc trouvé
-est écrit sur disque avant son envoi. Les chiffres publics sont sur
-`/api/v1/miningboard/BTC`. `btc_pool_test.py` le vérifie en regtest : Core
-accepte les blocs, la récompense est partagée à 98 % et 2 %, et aucun mineur
-n'est déconnecté à l'arrivée d'un bloc.
+`solo_pool.py` sert les mineurs en solo, sur la boucle locale : Bitcoin sur
+Floresta, et DGB, PPC, BCH ou XEC sur leur nœud officiel. Avec un nœud
+Namecoin, `ADRESSE_BTC+ADRESSE_NMC.nom` mine les deux chaînes à la fois ; si
+Namecoin s'arrête, Bitcoin continue. Un bloc trouvé est écrit sur disque
+avant son envoi. Les chiffres publics sont sur `/api/v1/miningboard/CODE`.
+
+`solo_pool_test.py` (BTC et NMC) et `solo_pool_coins_test.py` (les autres) le
+vérifient en regtest : les nœuds officiels acceptent les blocs, et la
+récompense est partagée à 98 % et 2 %.
 
 ## Vérifications
 

@@ -1,4 +1,7 @@
-"""Solo Bitcoin pool on top of Floresta: Stratum V1 for miners, public figures over HTTP.
+"""Solo pool: Stratum V1 for miners, public figures over HTTP.
+
+Bitcoin runs on Floresta, the other coins on their own node. With Namecoin as a second node, a
+Bitcoin miner who logs in with BTC_ADDRESS+NMC_ADDRESS.name mines both at the same time.
 
 Reuses the coinbase and block code of the BDL pool. Compared with its server, miners learn about
 a new block at once and stay connected while the next template is being prepared. Only listens on
@@ -16,13 +19,16 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
-from bitcoin_solo import DIFF_ONE, Core, Job, validate_template, word  # noqa: E402
+from bitcoin_solo import DIFF_ONE, Core, Job, digest, validate_template, word  # noqa: E402
 
 MAX_MINERS = 500
 IDLE = 600  # Without a share for that long, a miner gives its place when the pool is full
 MAX_SEEN = 100_000
 WINDOW = 600  # Seconds of shares used to estimate the hashrate
 MASK = 0x1fffe000
+UNITS = {"XEC": 100, "PPC": 10**6}
+# Seconds between two SHA-256d blocks. Peercoin mixes them with proof of stake, at no fixed pace.
+SPACING = {"BTC": 600, "NMC": 600, "BCH": 600, "XEC": 600, "DGB": 75}
 
 
 def iso(at):
@@ -31,7 +37,10 @@ def iso(at):
 
 class Node(Core):
     """Keeps a fresh template ready for every miner."""
-    ready = None
+
+    def usable(self):
+        """The last template, unless it is so old that the node must be stuck."""
+        return self.cached if self.cached and time.monotonic() - self.updated < 60 else None
 
     async def fetch(self):
         state = await self.call("getblockchaininfo")
@@ -40,7 +49,7 @@ class Node(Core):
         template = await self.call("getblocktemplate", {"rules": ["segwit"]})
         if template.get("dryrun"):
             raise ValueError("The node is in dry run")
-        validate_template(template, "BTC", self.network)
+        validate_template(template, self.symbol, self.network)
         self.cached, self.updated = template, time.monotonic()
 
     async def follow(self):
@@ -57,14 +66,14 @@ class Node(Core):
                 if failing is None:
                     failing = time.monotonic()
                 elif failing and time.monotonic() - failing > 10:
-                    print("No template:", repr(e)[:200], flush=True)
+                    print(self.symbol, "no template:", repr(e)[:200], flush=True)
                     failing = 0
             await asyncio.sleep(.2)
 
     async def template(self):
         """The last template, unless it is so old that miners should go to their fallback pool."""
         for _ in range(100):
-            if self.cached and time.monotonic() - self.updated < 60:
+            if self.usable():
                 return self.cached
             await asyncio.sleep(.1)
         raise ValueError("No template")
@@ -75,18 +84,18 @@ class Miner:
         self.writer, self.active = writer, time.monotonic()
 
 
-class Pool:
-    def __init__(self, node, fee, args):
-        self.node, self.fee, self.difficulty, self.folder = node, fee, args.difficulty, args.folder
-        self.public = args.public
-        self.miners, self.shares, self.rejected = {}, collections.deque(), 0
-        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.found = self.folder / "found.json"
+class Ledger:
+    """Publishes the blocks found on one chain, and remembers them."""
+
+    def __init__(self, node, fee, folder):
+        self.node, self.fee, self.folder = node, fee, folder
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.found = folder / "found.json"
         self.blocks = json.loads(self.found.read_text()) if self.found.exists() else []
 
-    async def publish(self, job, raw, block_hash):
+    async def publish(self, height, raw, block_hash):
         """Sends a block to the node. Its bytes go to the disk first, whatever happens next."""
-        height = job.template["height"]
+        name = f"{self.node.symbol} BLOCK {height} {block_hash}"
         (self.folder / f"{height}-{block_hash}.hex").write_text(raw.hex())
         for attempt in range(5):
             try:
@@ -95,16 +104,23 @@ class Pool:
                     break
             except Exception as e:  # The node may be restarting
                 answer = repr(e)[:200]
-            print(f"BLOCK {height} {block_hash} attempt {attempt + 1}: {answer}", flush=True)
+            print(f"{name} attempt {attempt + 1}: {answer}", flush=True)
             await asyncio.sleep(attempt)
         accepted = answer in (None, "duplicate")
-        print(f"BLOCK {height} {block_hash}", "accepted" if accepted else "REFUSED", flush=True)
+        print(name, "accepted" if accepted else "REFUSED", flush=True)
         if accepted:
             self.blocks.append(dict(height=height, hash=block_hash, time=int(time.time())))
             draft = self.found.with_suffix(".tmp")
             draft.write_text(json.dumps(self.blocks))
             os.replace(draft, self.found)
         return accepted
+
+
+class Pool:
+    def __init__(self, main, aux, args):
+        self.main, self.aux, self.node = main, aux, main.node
+        self.difficulty, self.public = args.difficulty, args.public
+        self.miners, self.shares, self.rejected = {}, collections.deque(), 0
 
     def make_room(self):
         """Disconnects the miner that has been idle for the longest time, if there is one."""
@@ -122,7 +138,7 @@ class Pool:
         key, extra, previous = Miner(writer), secrets.token_bytes(4), None
         self.miners[key] = None
         jobs, seen = collections.OrderedDict(), set()
-        subscribed, user, script, mask = False, None, None, 0
+        subscribed, user, script, second, mask = False, None, None, None, 0
         share_target = DIFF_ONE // self.difficulty
 
         def write(**message):
@@ -131,8 +147,12 @@ class Pool:
         async def refresh():
             nonlocal previous
             template = await self.node.template()
-            job = Job(template, script, self.fee, extra)
-            clean, previous = previous != job.previous, job.previous
+            # If the second node is stuck, go on with the first one alone
+            other = self.aux.node.usable() if second else None
+            child = Job(other, second, self.aux.fee, extra) if other else None
+            job = Job(template, script, self.main.fee, extra, child)
+            tips = job.previous, child and child.previous
+            clean, previous = previous != tips, tips
             if clean:
                 jobs.clear()
                 seen.clear()
@@ -140,7 +160,7 @@ class Pool:
                 jobs.popitem(last=False)
             jobs[job.id] = job
             if clean:
-                write(id=None, method="mining.set_difficulty", params=[min(self.difficulty, DIFF_ONE / job.target)])
+                write(id=None, method="mining.set_difficulty", params=[min(self.difficulty, DIFF_ONE / job.threshold())])
             write(id=None, method="mining.notify", params=job.notify(clean))
             return job
 
@@ -159,20 +179,28 @@ class Pool:
                 version = version & ~mask | bits
             if not job.template["mintime"] <= timestamp <= time.time() + 7200:
                 raise ValueError("Invalid timestamp")
-            work, block, _ = job.candidate(extra2.to_bytes(4, "big"), timestamp, nonce, version)
-            if work > max(share_target, job.target):
+            work, block, proof = job.candidate(extra2.to_bytes(4, "big"), timestamp, nonce, version)
+            if work > max(share_target, job.threshold()):
                 raise ValueError("Low difficulty")
             if work in seen:
                 raise ValueError("Duplicate share")
             seen.add(work)
             key.active = time.monotonic()
-            self.shares.append(key.active)
+            self.shares.append((key.active, second is not None))
+            found = []
             if block:
+                found.append(self.main.publish(job.template["height"], block, f"{work:064x}"))
+            if proof:
+                header = job.aux_header
+                raw = header[:80] + proof + header[80:]
+                found.append(self.aux.publish(job.child.template["height"], raw, digest(header[:80])[::-1].hex()))
+            if found:
                 # Finish even if the miner disconnects right after
-                task = asyncio.create_task(self.publish(job, block, f"{work:064x}"))
-                running.add(task)
-                task.add_done_callback(running.discard)
-                if not await asyncio.shield(task):
+                tasks = [asyncio.create_task(publication) for publication in found]
+                for task in tasks:
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+                if not any(await asyncio.shield(asyncio.gather(*tasks))):
                     raise ValueError("Rejected block")
             return True
 
@@ -182,12 +210,13 @@ class Pool:
                 now, cached = time.monotonic(), self.node.cached
                 if user is None and now - started > 20:
                     break
-                if user and (current is None or cached and cached is not current.template
-                             and (cached["previousblockhash"] != current.template["previousblockhash"]
-                                  or now - sent >= 20)):
-                    current, sent = await refresh(), now
+                other = self.aux.node.cached if second else None
+                tips = cached and cached["previousblockhash"], other and other["previousblockhash"]
+                if user and (current is None or cached and (tips != current or now - sent >= 20)):
+                    await refresh()
+                    current, sent = tips, now
                     await asyncio.wait_for(writer.drain(), 5)
-                if user and now - self.node.updated > 60:
+                if user and not self.node.usable():
                     await self.node.template()
                 try:
                     line = await asyncio.wait_for(reader.readline(), .25)
@@ -210,7 +239,12 @@ class Pool:
                         name = params[0]
                         if not isinstance(name, str) or len(name) > 128:
                             raise ValueError("Invalid worker")
-                        script = await self.node.script(name.split(".", 1)[0])
+                        addresses = name.split(".", 1)[0].split("+")
+                        if len(addresses) > 1 + (self.aux is not None):
+                            raise ValueError("Too many payout addresses")
+                        payout = await self.node.script(addresses[0])
+                        second = await self.aux.node.script(addresses[1]) if addresses[1:] else None
+                        script = payout
                         user, result = name, True
                         self.miners[key] = name
                     elif method == "mining.submit":
@@ -232,27 +266,34 @@ class Pool:
             self.miners.pop(key, None)
             writer.close()
 
-    def stats(self):
-        now, template = time.monotonic(), self.node.cached
-        while self.shares and now - self.shares[0] > WINDOW:
+    def stats(self, ledger):
+        now, node, template = time.monotonic(), ledger.node, ledger.node.usable()
+        while self.shares and now - self.shares[0][0] > WINDOW:
             self.shares.popleft()
-        if not template or now - self.node.updated > 60:
+        if not template:
             return None
-        names = [name for name in self.miners.values() if name]
+        first = ledger is self.main
+        shares = sum(first or merged for _, merged in self.shares)
+        names = [name.split(".", 1)[0].split("+") for name in self.miners.values() if name]
+        payouts = [name[0 if first else 1] for name in names if first or name[1:]]
         difficulty = DIFF_ONE / int(template["target"], 16)
         span = max(60, min(WINDOW, now - BEGIN))
+        fees = sum(tx["fee"] for tx in template["transactions"])
+        network = {"difficulty": difficulty, "height": template["height"] - 1,
+                   "block_reward": (template["coinbasevalue"] - fees) / UNITS.get(node.symbol, 10**8)}
+        if spacing := SPACING.get(node.symbol):
+            network.update(hashrate=difficulty * 2**32 / spacing, block_time=spacing)
         out = {
-            "spec": "miningboard-pool-v1", "coin": "BTC", "algorithm": "SHA-256d", "updated_at": iso(time.time()),
-            "pool": {"hashrate": len(self.shares) * self.difficulty * 2**32 / span,
-                     "miners": len({name.split(".", 1)[0] for name in names}), "workers": len(names),
-                     "fee_percent": 2, "payout_scheme": "SOLO", "blocks_found": len(self.blocks)},
-            "network": {"hashrate": difficulty * 2**32 / 600, "difficulty": difficulty,
-                        "height": template["height"] - 1, "block_time": 600,
-                        "block_reward": (50 * 10**8 >> (template["height"] // 210_000)) / 1e8},
-            "blocks": self.blocks[-20:][::-1],
+            "spec": "miningboard-pool-v1", "coin": node.symbol, "algorithm": "SHA-256d",
+            "updated_at": iso(time.time()),
+            "pool": {"hashrate": shares * self.difficulty * 2**32 / span,
+                     "miners": len(set(payouts)), "workers": len(payouts),
+                     "fee_percent": 2, "payout_scheme": "SOLO", "blocks_found": len(ledger.blocks)},
+            "network": network,
+            "blocks": ledger.blocks[-20:][::-1],
         }
-        if self.blocks:
-            out["pool"]["last_block_at"] = iso(self.blocks[-1]["time"])
+        if ledger.blocks:
+            out["pool"]["last_block_at"] = iso(ledger.blocks[-1]["time"])
         if self.public:
             out["stratum"] = [{"url": f"stratum+tcp://{self.public}", "region": "eu", "tls": False}]
         return out
@@ -261,8 +302,9 @@ class Pool:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
             method, path = head.split(b" ", 2)[:2]
-            stats = self.stats() if method in (b"GET", b"HEAD") and path.split(b"?")[0] == PATH else None
-            known = path.split(b"?")[0] == PATH
+            chains = {PATH + chain.node.symbol.encode(): chain for chain in (self.main, self.aux) if chain}
+            known = chains.get(path.split(b"?")[0])
+            stats = self.stats(known) if known and method in (b"GET", b"HEAD") else None
             status = "200 OK" if stats else "503 Service Unavailable" if known else "404 Not Found"
             body = json.dumps(stats or {"error": "unavailable" if known else "not found"}).encode()
             writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
@@ -276,13 +318,28 @@ class Pool:
             writer.close()
 
 
-PATH = b"/api/v1/miningboard/BTC"
+async def join(ledger, address):
+    """Waits for the second node. Bitcoin goes on without it."""
+    while ledger.fee is None:
+        try:
+            ledger.fee = await ledger.node.script(address)
+        except Exception as e:
+            print(ledger.node.symbol, "not ready:", repr(e)[:200], flush=True)
+            await asyncio.sleep(10)
+    await ledger.node.follow()
+
+
+PATH = b"/api/v1/miningboard/"
 BEGIN = time.monotonic()
 running = set()
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coin", choices=["BTC", "BCH", "XEC", "DGB", "PPC"], default="BTC")
+    parser.add_argument("--nmc-rpc", type=int, help="Namecoin node, for merged mining with Bitcoin")
+    parser.add_argument("--nmc-cookie", type=Path)
+    parser.add_argument("--nmc-fee-address")
     parser.add_argument("--chain", choices=["main", "regtest"], default="main")
     parser.add_argument("--rpc", required=True, type=int)
     parser.add_argument("--cookie", required=True, type=Path)
@@ -293,13 +350,22 @@ async def main():
     parser.add_argument("--public", help="host:port shown to miners")
     parser.add_argument("--difficulty", type=int, default=2048)
     args = parser.parse_args()
-    node = Node(args.rpc, args.cookie, "BTC", args.chain)
-    follow = asyncio.create_task(node.follow())
-    pool = Pool(node, await node.script(args.fee_address), args)
+    node = Node(args.rpc, args.cookie, args.coin, args.chain)
+    if args.coin != "BTC":
+        await node.check()
+    follow = [asyncio.create_task(node.follow())]
+    main_chain, aux = Ledger(node, await node.script(args.fee_address), args.folder), None
+    if args.nmc_rpc:
+        if args.coin != "BTC":
+            raise ValueError("Only Bitcoin is merged with Namecoin")
+        other = Node(args.nmc_rpc, args.nmc_cookie, "NMC", args.chain)
+        aux = Ledger(other, None, args.folder / "nmc")
+        follow.append(asyncio.create_task(join(aux, args.nmc_fee_address)))
+    pool = Pool(main_chain, aux, args)
     await node.template()
     stratum = await asyncio.start_server(pool.session, "127.0.0.1", args.port, limit=4096)
     http = await asyncio.start_server(pool.http, "127.0.0.1", args.http, limit=8192)
-    print("Ready at height", node.cached["height"], flush=True)
+    print(args.coin, "ready at height", node.cached["height"], flush=True)
     stop = asyncio.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(name, stop.set)
@@ -307,13 +373,14 @@ async def main():
         try:
             await asyncio.wait_for(stop.wait(), 600)
         except TimeoutError:
-            stats = pool.stats()
+            stats = pool.stats(pool.main)
             print(json.dumps(stats and stats["pool"]), "rejected", pool.rejected, flush=True)
     stratum.close()
     http.close()
     if running:
         await asyncio.wait(running, timeout=30)
-    follow.cancel()
+    for task in follow:
+        task.cancel()
 
 
 if __name__ == "__main__":

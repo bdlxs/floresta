@@ -1,4 +1,4 @@
-"""Regtest: btc_pool.py on Floresta, with Core as the judge of its blocks and payouts."""
+"""Regtest: solo_pool.py on Floresta and Namecoin. Core and namecoind judge blocks and payouts."""
 import argparse
 import json
 import os
@@ -17,8 +17,8 @@ from mining_pool import WINDOW
 from native_test import ROOT, daemon, port, regtest
 
 
-def figures(http):
-    url = f"http://127.0.0.1:{http}/api/v1/miningboard/BTC"
+def figures(http, coin="BTC"):
+    url = f"http://127.0.0.1:{http}/api/v1/miningboard/{coin}"
     return json.load(urllib.request.urlopen(url, timeout=5))
 
 
@@ -27,7 +27,13 @@ def run(florestad, utreexod):
     listen, stratum, http = port(), port(), port()
     with (regtest(ROOT / "coins-v1", "BTC") as (ref, p2p),
           tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as side,
-          tempfile.TemporaryDirectory() as kept):
+          tempfile.TemporaryDirectory() as kept, regtest(ROOT / "coins-v1", "NMC") as (other, _)):
+        def names(method, *params):  # A new connection each time: it closes idle ones
+            return other.request(method, params)
+
+        names("createwallet", "names")
+        name, name_fee = (names("getnewaddress", "", "bech32") for _ in range(2))
+        names("generatetoaddress", 101, name)
         core = Local(ref)
         core("createwallet", "pool")
         payout, miner, fee = (core("getnewaddress", "", "bech32") for _ in range(3))
@@ -35,9 +41,10 @@ def run(florestad, utreexod):
         with bridge(utreexod, Path(side), p2p, listen), daemon(florestad, Path(tmp), (p2p, listen)) as node:
             rpc = Local(node)
             follow(core, rpc, "initial sync")
-            command = [sys.executable, "-EBu", str(Path(__file__).with_name("btc_pool.py")), "--chain", "regtest",
+            command = [sys.executable, "-EBu", str(Path(__file__).with_name("solo_pool.py")), "--chain", "regtest",
                        "--rpc", str(node.port), "--cookie", str(node.cookie), "--fee-address", fee,
-                       "--folder", kept, "--port", str(stratum), "--http", str(http), "--public", "pool.test:1"]
+                       "--folder", kept, "--port", str(stratum), "--http", str(http), "--public", "pool.test:1",
+                       "--nmc-rpc", str(other.port), "--nmc-cookie", str(other.cookie), "--nmc-fee-address", name_fee]
             pool = subprocess.Popen(command)
             try:
                 def ready():
@@ -68,6 +75,29 @@ def run(florestad, utreexod):
                         worker.read()
                     assert worker.call("mining.submit", *share)["error"][0] == 21
 
+                # A miner of both chains, with the same work
+                both = Miner("127.0.0.1", stratum, f"{miner}+{name}.both")
+                share = both.share("00000001", 1 << 13)
+                assert both.call("mining.submit", *share)["result"] is True
+                wait(lambda: core("getblockcount") == 134, "Bitcoin block")
+                follow(core, rpc, "our block")
+                assert names("getblockcount") == 102, "Namecoin block"
+                block = names("getblock", names("getbestblockhash"), 2)
+                paid = {o["scriptPubKey"].get("address"): round(o["value"] * 1e8)
+                        for o in block["tx"][0]["vout"] if o["value"]}
+                total = sum(paid.values())
+                assert paid == {name: total - total // 50, name_fee: total // 50}, paid
+                stats = figures(http, "NMC")
+                assert stats["pool"]["workers"] == 1 and stats["blocks"][0]["hash"] == names("getbestblockhash"), stats
+                print("One share, two blocks: accepted by Core and by Namecoin, 98 % and 2 % on both")
+                names("generatetoaddress", 1, name)
+                begin, old = time.monotonic(), both.job[0]
+                while both.job[0] == old or not both.job[8]:
+                    both.read()
+                print(f"New job {time.monotonic() - begin:.2f} s after a Namecoin block")
+                while idle.job[0] == old or not idle.job[8]:
+                    idle.read()
+
                 # Blocks of others: nobody gets disconnected
                 for _ in range(5):
                     begin = time.monotonic()
@@ -77,9 +107,9 @@ def run(florestad, utreexod):
                         idle.read()
                     print(f"New job {time.monotonic() - begin:.2f} s after a block of someone else")
                 stats = figures(http)
-                assert stats["pool"]["workers"] == 2 and stats["pool"]["miners"] == 1, stats
-                assert [b["height"] for b in stats["blocks"]] == [133, 132, 131], stats
-                assert len(list(Path(kept).glob("*.hex"))) == 3
+                assert stats["pool"]["workers"] == 3 and stats["pool"]["miners"] == 1, stats
+                assert [b["height"] for b in stats["blocks"]] == [134, 133, 132, 131], stats
+                assert len(list(Path(kept).glob("*.hex"))) == 4
                 print("OK", json.dumps(stats["pool"]))
             finally:
                 pool.terminate()
