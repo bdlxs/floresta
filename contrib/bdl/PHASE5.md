@@ -9,7 +9,7 @@ publie les blocs trouvés. Tout est désactivé par défaut.
 | `FLORESTA_COIN_SNAPSHOT`, `FLORESTA_COIN_HEIGHT`, `FLORESTA_COIN_HASH` | Premier démarrage du mode sans preuve : fichier de `dumptxoutset`, sa hauteur et son `txoutset_hash`. |
 | `FLORESTA_COIN_CHECK=1` | Écrit au démarrage l'empreinte de toutes les pièces, à comparer à `gettxoutsetinfo` de Core. |
 | `FLORESTA_TEMPLATE_DRY_RUN=1` | Ouvre `getblocktemplate` sur le mainnet, sans envoi possible. |
-| `FLORESTA_MAINNET_MINING=1` | Ouvre aussi `submitblock` sur le mainnet. **Jamais activée à ce jour.** |
+| `FLORESTA_MAINNET_MINING=1` | Ouvre aussi `submitblock` sur le mainnet. |
 
 ## Principe
 
@@ -51,6 +51,14 @@ Import du 27 décembre 2026 : 161 002 060 pièces au bloc 980 896, 2 min 30,
 Sur 1 681 blocs du mainnet (976 680 à 978 360), les frais font 0,68 % du
 revenu. Sans la base, une fenêtre de 144 blocs en récupère 61 %, une de 1 008
 blocs 74 %.
+
+## Pool Bitcoin
+
+`btc_pool.py` sert les mineurs en solo, sur la boucle locale. Un bloc trouvé
+est écrit sur disque avant son envoi. Les chiffres publics sont sur
+`/api/v1/miningboard/BTC`. `btc_pool_test.py` le vérifie en regtest : Core
+accepte les blocs, la récompense est partagée à 98 % et 2 %, et aucun mineur
+n'est déconnecté à l'arrivée d'un bloc.
 
 ## Vérifications
 

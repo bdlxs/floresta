@@ -323,3 +323,53 @@ fn a_replacement_respects_the_size_limit() {
     bigger.output.extend(tx(&[], &[1; 20]).output);
     assert_eq!(net.accept(&bigger), Err(Refused::Unavailable));
 }
+
+#[test]
+fn children_wait_for_their_parents() {
+    let mut net = Net::new(32);
+    let funding = net.fund(&[100_000, 100_000]);
+    let parents = [
+        tx(&[out(&funding, 0)], &[99_000]),
+        tx(&[out(&funding, 1)], &[98_000]),
+    ];
+    let child = tx(&[out(&parents[0], 0), out(&parents[1], 0)], &[190_000]);
+    let grandchild = tx(&[out(&child, 0)], &[180_000]);
+    let ids = |txs: &[Transaction]| {
+        let mut ids: Vec<_> = txs.iter().map(Transaction::compute_txid).collect();
+        ids.sort();
+        ids
+    };
+    let mut receive =
+        |tx: &Transaction, peer| (net.pool).receive(&net.chain, &net.coins, tx.clone(), peer);
+    assert_eq!(receive(&grandchild, 1), ids(std::slice::from_ref(&child)));
+    assert_eq!(receive(&child, 1), ids(&parents));
+    assert_eq!(receive(&parents[0], 1), []);
+    assert_eq!(receive(&parents[1], 1), []);
+    assert_eq!(net.pool.len(), 4);
+    assert!(net.pool.orphans.is_empty());
+}
+
+#[test]
+fn a_peer_can_not_fill_the_waiting_room() {
+    let mut net = Net::new(32);
+    net.fund(&[1_000]);
+    let orphan = |n: u32| {
+        let parent = Txid::hash(&n.to_le_bytes());
+        tx(&[OutPoint::new(parent, 0)], &[1_000])
+    };
+    for n in 0..1_000 {
+        net.pool.receive(&net.chain, &net.coins, orphan(n), 1);
+    }
+    let waiting = |pool: &TxPool, range: std::ops::Range<u32>| {
+        range
+            .filter(|n| pool.orphans.contains(&orphan(*n).compute_txid()))
+            .count()
+    };
+    assert_eq!(waiting(&net.pool, 0..1_000), 100);
+    // Another peer still has its own room, and gets asked for the parent
+    let asked = net.pool.receive(&net.chain, &net.coins, orphan(2_000), 2);
+    assert_eq!(asked.len(), 1);
+    net.pool.retries(Some(1));
+    assert_eq!(waiting(&net.pool, 0..1_000), 0);
+    assert_eq!(waiting(&net.pool, 2_000..2_001), 1);
+}

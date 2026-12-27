@@ -25,8 +25,10 @@ use super::local_proofs::selection::fill_block;
 use super::recent_coins::RecentCoins;
 use crate::node_context::PeerId;
 
+mod orphans;
 mod requests;
 
+use self::orphans::Orphans;
 use self::requests::Requests;
 
 /// Serialized size of the transactions we keep. The memory used is about twice as much.
@@ -82,6 +84,7 @@ pub(crate) struct TxPool {
     refused: HashSet<Txid>,
     refused_order: VecDeque<Txid>,
     requests: Requests,
+    orphans: Orphans,
     bytes: usize,
     pub counters: Counters,
 }
@@ -102,7 +105,7 @@ fn next_block(chain: &impl ChainBackend, coins: &RecentCoins) -> Option<(u32, u3
 impl TxPool {
     /// Whether it is worth downloading this transaction.
     pub fn wants(&self, txid: &Txid) -> bool {
-        !self.txs.contains_key(txid) && !self.refused.contains(txid)
+        !self.txs.contains_key(txid) && !self.refused.contains(txid) && !self.orphans.contains(txid)
     }
 
     /// Picks what to download among the transactions announced by a peer.
@@ -123,6 +126,7 @@ impl TxPool {
 
     /// What to ask to other peers, because the first ones are late or gone.
     pub fn retries(&mut self, gone: Option<PeerId>) -> Vec<(PeerId, Txid)> {
+        self.orphans.forget(gone, Instant::now());
         match gone {
             Some(peer) => self.requests.disconnected(peer),
             None => self.requests.expire(Instant::now()),
@@ -173,6 +177,75 @@ impl TxPool {
             }
         }
         result
+    }
+
+    /// Accepts a transaction sent by a peer. If some of its parents are missing, it waits here and
+    /// the result says which ones to ask to the same peer.
+    pub fn receive(
+        &mut self,
+        chain: &impl ChainBackend,
+        coins: &RecentCoins,
+        tx: Transaction,
+        peer: PeerId,
+    ) -> Vec<Txid> {
+        let txid = tx.compute_txid();
+        match self.accept(chain, coins, tx.clone()) {
+            Ok(()) => {
+                self.retry_children(chain, coins, vec![txid]);
+                vec![]
+            }
+            Err(Refused::UnknownCoin) => self.wait(chain, coins, tx, peer),
+            Err(reason) => {
+                // Our limits may differ from the ones of our peers, so never punish them
+                tracing::debug!("transaction {txid} can't be mined: {reason:?}");
+                vec![]
+            }
+        }
+    }
+
+    fn wait(
+        &mut self,
+        chain: &impl ChainBackend,
+        coins: &RecentCoins,
+        tx: Transaction,
+        peer: PeerId,
+    ) -> Vec<Txid> {
+        let mut missing: Vec<_> = (tx.input.iter())
+            .map(|input| input.previous_output)
+            .filter(|p| !self.txs.contains_key(&p.txid) && coins.get(chain, p).is_none())
+            .map(|p| p.txid)
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.iter().any(|parent| self.refused.contains(parent)) {
+            return vec![];
+        }
+        let txid = tx.compute_txid();
+        if self.orphans.insert(tx, peer, missing.clone()) {
+            self.refused.remove(&txid);
+            return self.request(peer, missing);
+        }
+        vec![]
+    }
+
+    /// Tries again the transactions that were waiting for these parents.
+    pub fn retry_children(
+        &mut self,
+        chain: &impl ChainBackend,
+        coins: &RecentCoins,
+        mut parents: Vec<Txid>,
+    ) {
+        while let Some(parent) = parents.pop() {
+            for (tx, peer) in self.orphans.take_children(&parent) {
+                let txid = tx.compute_txid();
+                match self.accept(chain, coins, tx.clone()) {
+                    Ok(()) => parents.push(txid),
+                    // Its other parents have been requested already
+                    Err(Refused::UnknownCoin) => drop(self.wait(chain, coins, tx, peer)),
+                    Err(_) => {}
+                }
+            }
+        }
     }
 
     fn verify_and_insert(
@@ -347,6 +420,7 @@ impl TxPool {
             let id = tx.compute_txid();
             // Its children stay, they now spend a confirmed coin
             self.remove(&id);
+            self.orphans.remove(&id);
             confirmed.insert(id);
         }
         let rivals: HashSet<Txid> = (block.txdata.iter())
@@ -374,6 +448,7 @@ impl TxPool {
         let old = std::mem::take(self);
         self.counters = old.counters.clone();
         self.requests = old.requests;
+        self.orphans = old.orphans;
         let pooled = old.txs.into_values().map(|pooled| pooled.tx);
         let mut waiting: Vec<_> = disconnected.into_iter().chain(pooled).collect();
         loop {

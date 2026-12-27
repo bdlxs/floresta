@@ -57,6 +57,8 @@ impl<Chain: ChainBackend> NodeCommon<Chain> {
         recent.connect(&self.chain, block, height);
         if extends {
             self.tx_pool.connect(block);
+            let confirmed = block.txdata.iter().map(|tx| tx.compute_txid()).collect();
+            (self.tx_pool).retry_children(&self.chain, recent, confirmed);
         } else {
             self.tx_pool.replay(&self.chain, recent, disconnected);
         }

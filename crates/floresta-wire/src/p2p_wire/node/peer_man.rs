@@ -563,10 +563,8 @@ where
         let common = &mut self.common;
         let asked = common.tx_pool.received(peer, &txid);
         if let Some(coins) = common.recent.as_ref().filter(|_| asked) {
-            // Our window may be shorter than the one of our peers, so never punish them
-            if let Err(reason) = common.tx_pool.accept(&common.chain, coins, tx) {
-                debug!("transaction {txid} can't be mined: {reason:?}");
-            }
+            let parents = common.tx_pool.receive(&common.chain, coins, tx, peer);
+            self.request_transactions(parents.into_iter().map(|id| (peer, id)).collect());
         }
 
         Ok(())
