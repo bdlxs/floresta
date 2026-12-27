@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
 from bitcoin_solo import DIFF_ONE, Core, Job, validate_template, word  # noqa: E402
 
 MAX_MINERS = 500
+IDLE = 600  # Without a share for that long, a miner gives its place when the pool is full
+MAX_SEEN = 100_000
 WINDOW = 600  # Seconds of shares used to estimate the hashrate
 MASK = 0x1fffe000
 
@@ -68,6 +70,11 @@ class Node(Core):
         raise ValueError("No template")
 
 
+class Miner:
+    def __init__(self, writer):
+        self.writer, self.active = writer, time.monotonic()
+
+
 class Pool:
     def __init__(self, node, fee, args):
         self.node, self.fee, self.difficulty, self.folder = node, fee, args.difficulty, args.folder
@@ -99,11 +106,20 @@ class Pool:
             os.replace(draft, self.found)
         return accepted
 
+    def make_room(self):
+        """Disconnects the miner that has been idle for the longest time, if there is one."""
+        oldest = min(self.miners, key=lambda miner: miner.active)
+        if time.monotonic() - oldest.active < IDLE:
+            return False
+        del self.miners[oldest]
+        oldest.writer.close()
+        return True
+
     async def session(self, reader, writer):
-        if len(self.miners) >= MAX_MINERS:
+        if len(self.miners) >= MAX_MINERS and not self.make_room():
             writer.close()
             return
-        key, extra = object(), secrets.token_bytes(4)
+        key, extra, previous = Miner(writer), secrets.token_bytes(4), None
         self.miners[key] = None
         jobs, seen = collections.OrderedDict(), set()
         subscribed, user, script, mask = False, None, None, 0
@@ -113,9 +129,10 @@ class Pool:
             writer.write(json.dumps(message).encode() + b"\n")
 
         async def refresh():
+            nonlocal previous
             template = await self.node.template()
             job = Job(template, script, self.fee, extra)
-            clean = not jobs or next(reversed(jobs.values())).previous != job.previous
+            clean, previous = previous != job.previous, job.previous
             if clean:
                 jobs.clear()
                 seen.clear()
@@ -148,7 +165,8 @@ class Pool:
             if work in seen:
                 raise ValueError("Duplicate share")
             seen.add(work)
-            self.shares.append(time.monotonic())
+            key.active = time.monotonic()
+            self.shares.append(key.active)
             if block:
                 # Finish even if the miner disconnects right after
                 task = asyncio.create_task(self.publish(job, block, f"{work:064x}"))
@@ -197,9 +215,6 @@ class Pool:
                         self.miners[key] = name
                     elif method == "mining.submit":
                         result = await submit(params)
-                        if len(seen) >= 4096:
-                            current = None
-                            jobs.clear()
                     else:
                         error = [20, "Unsupported request", None]
                 except (ValueError, KeyError, TypeError, IndexError) as e:
@@ -209,10 +224,12 @@ class Pool:
                     error = [code.get(reason, 20), reason[:80], None]
                 write(id=message.get("id"), result=result, error=error)
                 await asyncio.wait_for(writer.drain(), 5)
+                if len(seen) >= MAX_SEEN:
+                    break  # It comes back with another extranonce, so old shares can't be reused
         except (OSError, ValueError, TypeError, KeyError, AttributeError, TimeoutError):
             pass
         finally:
-            del self.miners[key]
+            self.miners.pop(key, None)
             writer.close()
 
     def stats(self):

@@ -563,8 +563,8 @@ where
         let common = &mut self.common;
         let asked = common.tx_pool.received(peer, &txid);
         if let Some(coins) = common.recent.as_ref().filter(|_| asked) {
-            let parents = common.tx_pool.receive(&common.chain, coins, tx, peer);
-            self.request_transactions(parents.into_iter().map(|id| (peer, id)).collect());
+            let wanted = common.tx_pool.receive(&common.chain, coins, tx, peer);
+            self.request_transactions(wanted);
         }
 
         Ok(())

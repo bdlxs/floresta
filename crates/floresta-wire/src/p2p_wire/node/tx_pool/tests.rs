@@ -341,8 +341,13 @@ fn children_wait_for_their_parents() {
     };
     let mut receive =
         |tx: &Transaction, peer| (net.pool).receive(&net.chain, &net.coins, tx.clone(), peer);
-    assert_eq!(receive(&grandchild, 1), ids(std::slice::from_ref(&child)));
-    assert_eq!(receive(&child, 1), ids(&parents));
+    let asked = |txs: &[Transaction]| {
+        let ids = ids(txs).into_iter();
+        ids.map(|id| (1, id)).collect::<Vec<_>>()
+    };
+    let only_child = asked(std::slice::from_ref(&child));
+    assert_eq!(receive(&grandchild, 1), only_child);
+    assert_eq!(receive(&child, 1), asked(&parents));
     assert_eq!(receive(&parents[0], 1), []);
     assert_eq!(receive(&parents[1], 1), []);
     assert_eq!(net.pool.len(), 4);
@@ -372,4 +377,52 @@ fn a_peer_can_not_fill_the_waiting_room() {
     net.pool.retries(Some(1));
     assert_eq!(waiting(&net.pool, 0..1_000), 0);
     assert_eq!(waiting(&net.pool, 2_000..2_001), 1);
+}
+
+#[test]
+fn a_wrong_copy_waiting_does_not_hide_the_right_one() {
+    let mut net = Net::new(32);
+    let funding = net.fund(&[100_000]);
+    let mut parent = tx(&[out(&funding, 0)], &[99_000]);
+    parent.output[0].script_pubkey = open_script().to_p2wsh();
+    let mut good = tx(&[out(&parent, 0)], &[98_000]);
+    let wrong = good.clone();
+    good.input[0].witness.push(open_script().as_bytes());
+    let (parent_id, id) = (parent.compute_txid(), good.compute_txid());
+
+    let pool = &mut net.pool;
+    let asked = pool.receive(&net.chain, &net.coins, wrong, 1);
+    assert_eq!(asked, [(1, parent_id)]);
+    assert_eq!(pool.request(2, vec![id]), [], "remembered for later");
+    // The parent arrives, the copy of peer 1 is wrong: ask peer 2
+    let asked = pool.receive(&net.chain, &net.coins, parent, 1);
+    assert_eq!(asked, [(2, id)]);
+    assert_eq!(pool.receive(&net.chain, &net.coins, good, 2), []);
+    assert_eq!(pool.len(), 2);
+}
+
+#[test]
+fn others_are_asked_when_a_peer_leaves() {
+    let mut net = Net::new(32);
+    net.fund(&[1_000]);
+    let orphan = tx(&[OutPoint::new(Txid::hash(&[7]), 0)], &[1_000]);
+    let id = orphan.compute_txid();
+    net.pool.receive(&net.chain, &net.coins, orphan, 1);
+    assert_eq!(net.pool.request(2, vec![id]), []);
+    assert_eq!(net.pool.retries(Some(1)), [(2, id)]);
+}
+
+#[test]
+fn a_full_waiting_room_refuses_nothing_for_others() {
+    let mut net = Net::new(32);
+    net.fund(&[1_000]);
+    let orphan = |n: u32| {
+        let parent = Txid::hash(&n.to_le_bytes());
+        tx(&[OutPoint::new(parent, 0)], &[1_000])
+    };
+    for n in 0..200 {
+        net.pool.receive(&net.chain, &net.coins, orphan(n), 1);
+    }
+    let id = orphan(199).compute_txid();
+    assert_eq!(net.pool.request(2, vec![id]), [id]);
 }

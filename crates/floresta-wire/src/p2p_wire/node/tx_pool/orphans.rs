@@ -18,13 +18,18 @@ const MAX_PER_PEER: usize = 100;
 const MAX_BYTES_PER_PEER: usize = 1_000_000;
 
 /// Beyond this, it would have too many ancestors to be accepted.
-const MAX_PARENTS: usize = 24;
+pub(super) const MAX_PARENTS: usize = 24;
+
+/// How many other peers we remember for each transaction.
+const MAX_OTHERS: usize = 4;
 
 const EXPIRY: Duration = Duration::from_secs(600);
 
-struct Orphan {
-    tx: Transaction,
-    peer: PeerId,
+pub(super) struct Orphan {
+    pub tx: Transaction,
+    pub peer: PeerId,
+    /// Peers that announced it too. The witness of this copy may be wrong, or its peer may leave.
+    pub others: Vec<PeerId>,
     since: Instant,
     parents: Vec<Txid>,
 }
@@ -59,6 +64,7 @@ impl Orphans {
         let orphan = Orphan {
             tx,
             peer,
+            others: vec![],
             since,
             parents,
         };
@@ -66,7 +72,19 @@ impl Orphans {
         true
     }
 
-    pub fn remove(&mut self, txid: &Txid) -> Option<(Transaction, PeerId)> {
+    /// Remembers that a peer has this transaction. Returns whether it is waiting here.
+    pub fn announced(&mut self, txid: &Txid, peer: PeerId) -> bool {
+        let Some(orphan) = self.txs.get_mut(txid) else {
+            return false;
+        };
+        let known = orphan.peer == peer || orphan.others.contains(&peer);
+        if !known && orphan.others.len() < MAX_OTHERS {
+            orphan.others.push(peer);
+        }
+        true
+    }
+
+    pub fn remove(&mut self, txid: &Txid) -> Option<Orphan> {
         let orphan = self.txs.remove(txid)?;
         for parent in &orphan.parents {
             if let Some(children) = self.children.get_mut(parent) {
@@ -76,17 +94,22 @@ impl Orphans {
                 }
             }
         }
-        Some((orphan.tx, orphan.peer))
+        Some(orphan)
     }
 
     /// Takes out everything that was waiting for this transaction.
-    pub fn take_children(&mut self, parent: &Txid) -> Vec<(Transaction, PeerId)> {
+    pub fn take_children(&mut self, parent: &Txid) -> Vec<Orphan> {
         let children = self.children.get(parent).cloned().unwrap_or_default();
         (children.iter()).filter_map(|id| self.remove(id)).collect()
     }
 
-    /// Forgets what a peer sent, or what has been waiting for too long.
-    pub fn forget(&mut self, gone: Option<PeerId>, now: Instant) {
+    /// Takes out what a peer sent when it leaves, or what has been waiting for too long.
+    pub fn forget(&mut self, gone: Option<PeerId>, now: Instant) -> Vec<Orphan> {
+        if let Some(peer) = gone {
+            for orphan in self.txs.values_mut() {
+                orphan.others.retain(|other| *other != peer);
+            }
+        }
         let old = |orphan: &Orphan| match gone {
             Some(peer) => orphan.peer == peer,
             None => now.saturating_duration_since(orphan.since) >= EXPIRY,
@@ -95,9 +118,7 @@ impl Orphans {
             .filter(|(_, orphan)| old(orphan))
             .map(|(txid, _)| *txid)
             .collect();
-        for txid in old {
-            self.remove(&txid);
-        }
+        old.iter().filter_map(|txid| self.remove(txid)).collect()
     }
 
     #[cfg(test)]

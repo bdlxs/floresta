@@ -49,6 +49,8 @@ def main():
             begin = time.monotonic()
             t = node("getblocktemplate", {"rules": ["segwit"]})
             delays.append(time.monotonic() - begin)
+            if t["height"] != node("getblockcount") + 1:
+                continue  # A block arrived in between
             check_template(t, node)
             if last and t["previousblockhash"] != last["previousblockhash"]:
                 height, tip = last["height"], node("getblockhash", last["height"])
