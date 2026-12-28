@@ -146,14 +146,10 @@ impl Net {
             return Err(bad("not a message"));
         }
         if size > MAX_MESSAGE {
-            // We asked for it: not a fault of the node
-            let mut header = [0; 80];
-            stream.read_exact(&mut header)?;
-            let rest = size as u64 - 80;
-            if io::copy(&mut stream.take(rest), &mut io::sink())? != rest {
+            // We asked for it: not a fault of the node, another one can have another block
+            if io::copy(&mut stream.take(size as u64), &mut io::sink())? != size as u64 {
                 return Err(bad("cut"));
             }
-            lock(&self.stakes).too_large(&header);
             return Ok((String::new(), vec![]));
         }
         // Memory grows with what really arrives
@@ -192,15 +188,15 @@ impl Net {
                 list.iter().map(|e| (crate::coin::block_hash(&e.header), crate::chain::parent(&e.header), e.past().time)).collect();
             (blocks, chain.coin.quorum)
         };
-        let wanted = {
-            let mut stakes = lock(&self.stakes);
-            stakes.review(&blocks, quorum);
-            stakes.wanted
-        };
+        lock(&self.stakes).review(&blocks, quorum);
         let peers: Vec<_> = lock(&self.peers).values().filter(|p| *lock(&p.synced)).cloned().collect();
-        if let (Some(hash), false) = (wanted, peers.is_empty()) {
-            let request = [&[1, 2, 0, 0, 0][..], &hash].concat();
-            let _ = self.send(&peers[random() as usize % peers.len()], "getdata", &request);
+        let mut stakes = lock(&self.stakes);
+        let Some(hash) = stakes.wanted else { return };
+        let from = random() as usize % peers.len().max(1);
+        let peer = peers.iter().cycle().skip(from).take(peers.len()).find(|p| stakes.ask(p.group));
+        drop(stakes);
+        if let Some(peer) = peer {
+            let _ = self.send(peer, "getdata", &[&[1, 2, 0, 0, 0][..], &hash].concat());
         }
     }
 
@@ -577,7 +573,7 @@ mod tests {
             });
             let got = net.receive(&mut near).and_then(|_| net.receive(&mut near));
             assert_eq!(got.map_or_else(|e| e.to_string(), |m| m.0), why);
-            assert!(lock(&net.stakes).wanted.is_none());
+            assert_eq!(lock(&net.stakes).wanted.is_some(), asked);
         }
     }
 

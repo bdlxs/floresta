@@ -18,10 +18,10 @@ const WARM: Duration = Duration::from_secs(600);
 const FRESH: Duration = Duration::from_secs(2400);
 /// Proofs known by less than half of the nodes weigh at most this part of the others
 const MINORITY: u64 = 5;
-/// How many of them can count, so that inventing many costs us nothing
-const RARE: usize = 64;
-/// How many times we ask for the same block
-const TRIES: u32 = 8;
+/// How many of them can count: the smallest ones never do, so inventing many costs us nothing
+const RARE: u64 = 64;
+/// How many nodes we ask for the same block
+const TRIES: usize = 8;
 
 pub struct Proof {
     /// The weight of the proof: 1 for 10,000 XEC
@@ -40,7 +40,8 @@ pub struct Stakes {
     paid: HashMap<Hash, Vec<Vec<u8>>>,
     /// The next block to read
     pub wanted: Option<Hash>,
-    tries: HashMap<Hash, u32>,
+    /// Which groups of nodes we asked for each block
+    tries: HashMap<Hash, HashSet<u32>>,
     /// Proofs that the network skips for now
     away: HashSet<Hash>,
     start: Instant,
@@ -159,13 +160,15 @@ impl Stakes {
             .partition(|(id, ..)| 2 * votes(id) > lists.len());
         // The stakes themselves cannot be checked here: a few nodes could invent a huge one
         let mut room = sure.iter().map(|(_, p, _)| p.score).sum::<u64>() / MINORITY;
-        some.sort_by_key(|(id, p, _)| (std::cmp::Reverse(votes(id)), p.score, **id));
+        let least = room.div_ceil(RARE);
+        some.retain(|(_, p, _)| p.score >= least);
+        // At equal votes, the ones that we have known for longer come first
+        some.sort_by_key(|(id, p, _)| (std::cmp::Reverse(votes(id)), p.since, p.score, **id));
         some.retain(|(_, p, _)| {
             let fits = p.score <= room;
             room -= if fits { p.score } else { 0 };
             fits
         });
-        some.truncate(RARE);
         Some(sure.into_iter().chain(some).collect())
     }
 
@@ -187,7 +190,7 @@ impl Stakes {
             return;
         }
         // A block that nobody gives, or too large for us, is not worth asking forever
-        let lost = |hash: &Hash| !self.paid.contains_key(hash) && self.tries.get(hash).is_some_and(|&n| n >= TRIES);
+        let lost = |hash: &Hash| !self.paid.contains_key(hash) && self.tries.get(hash).is_some_and(|groups| groups.len() >= TRIES);
         let mut turns = HashMap::new();
         for (hash, parent, _) in blocks.iter().filter(|b| !lost(&b.0)) {
             if let Some((id, ..)) = first(&list, parent) {
@@ -204,6 +207,7 @@ impl Stakes {
                     // Until we know, nothing changes
                     away.extend(self.away.get(*id));
                 }
+                None => away.extend(self.away.get(*id)),
                 _ => {}
             }
         }
@@ -211,19 +215,13 @@ impl Stakes {
             eprintln!("staking proofs that the network skips: {}", away.len());
         }
         (self.away, self.wanted) = (away, wanted);
-        if let Some(hash) = wanted {
-            *self.tries.entry(hash).or_default() += 1;
-        }
         self.paid.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
         self.tries.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
     }
 
-    /// The block that we wanted is too large to be read.
-    pub fn too_large(&mut self, header: &[u8]) {
-        if let Some(hash) = self.wanted.filter(|hash| *hash == sha256d(header)) {
-            *self.tries.entry(hash).or_default() += TRIES / 2;
-            self.wanted = None;
-        }
+    /// Whether we can ask this group of nodes for the block that we want: once each.
+    pub fn ask(&mut self, group: u32) -> bool {
+        self.wanted.is_some_and(|hash| self.tries.entry(hash).or_default().insert(group))
     }
 
     /// Reads the block that we wanted.
@@ -416,7 +414,7 @@ mod tests {
         assert_eq!((wins(&[fake.clone()], 2), wins(&[fake.clone()], 1)), (0, 200));
         // Nor can they push out a real proof that few nodes know
         assert!(wins(&[rare.clone()], 3) > 10 && wins(&[rare.clone(), fake], 3) == wins(&[rare.clone()], 3));
-        let small: Vec<_> = (0..20).map(|i| proof(9_000 + i, 4)).collect();
+        let small: Vec<_> = (0..100).map(|i| proof(9_000 + i, 4)).collect();
         assert_eq!(wins(&[&[rare.clone()][..], &small].concat(), 3), wins(&[rare], 3));
     }
 
@@ -441,6 +439,7 @@ mod tests {
         for i in 0..20 {
             stakes.review(&[([9; 32], parent, 1000)], 3);
             assert_eq!(stakes.wanted.is_some(), i < TRIES);
+            assert!(stakes.ask(i as u32) == (i < TRIES) && !stakes.ask(i as u32));
         }
         // The one before it is read instead
         stakes.review(&[([9; 32], parent, 1000), ([8; 32], parent, 900)], 3);
@@ -457,6 +456,11 @@ mod tests {
             stakes.block(&raw).unwrap();
             stakes.review(&[(hash, parent, 1000)], 3);
             assert_eq!((stakes.wanted, stakes.winner(&parent, 1000, 3)), (None, Some(&[wins, wins][..])));
+            // Without anything to read, the last answer stays
+            stakes.review(&[([7; 32], [0; 32], 1000)], 3);
+            if stakes.wanted.is_none() {
+                assert_eq!(stakes.winner(&parent, 1000, 3), Some(&[wins, wins][..]));
+            }
         }
     }
 
