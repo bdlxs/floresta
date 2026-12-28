@@ -255,10 +255,11 @@ class Pool:
             else:
                 job = Job(template, script, self.main.fee, extra, child)
             tips = job.previous, child and child.previous, self.shared and self.shared.round
-            clean, previous = previous != tips, tips
+            clean, old, previous = previous != tips, previous, tips
             if clean:
                 jobs.clear()
-                seen.clear()
+                if not old or old[:2] != tips[:2]:
+                    seen.clear()  # On the same block, an old share could fit the new job too
             elif len(jobs) >= (2 if self.shared else 8):
                 jobs.popitem(last=False)
             jobs[job.id] = job

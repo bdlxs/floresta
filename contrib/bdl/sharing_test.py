@@ -114,6 +114,8 @@ class Sharing(unittest.TestCase):
             alone, other = b.share("00000001"), a.share("00000001")  # b's job pays only b
             self.assertIn("62" * 20, b.job[3])
             self.assertEqual(answer(a, other), 0)
+            fresh(a)  # The same work under another name: it only counts once
+            self.assertEqual(answer(a, [other[0], a.job[0], *other[2:]]), 22)
             fresh(b)
             self.assertTrue(b.job[8])
             self.assertNotIn("62" * 20, b.job[3])  # Only a has worked
