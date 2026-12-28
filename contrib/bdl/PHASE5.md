@@ -66,6 +66,26 @@ vérifient en regtest : les nœuds officiels acceptent les blocs, et la
 récompense est partagée à 98 % et 2 %. Ces bancs attendent les démons de chaque
 monnaie dans `~/.local/lib/bdl-multipool`.
 
+## Partage des blocs
+
+`--scheme` choisit qui un bloc paie. La pool ne garde jamais l'argent des
+mineurs : le bloc paie directement chacun, et 2 % à la pool.
+
+| Mode | Partage |
+| --- | --- |
+| `SOLO` | Tout au mineur qui trouve le bloc. Par défaut. |
+| `PPLNS` | Selon les dernières parts, pour deux blocs de travail. |
+| `PROP` | Selon les parts depuis le dernier bloc de la pool. Si ce bloc est remplacé par un autre, ses parts comptent à nouveau. |
+
+Un bloc paie une vingtaine de mineurs au plus, les plus gros d'abord. En
+`PROP`, les parts des autres restent comptées pour le bloc suivant. Les parts sont écrites
+sur disque toutes les 5 secondes. `/api/v1/shares/ADRESSE` donne la part d'un
+mineur. BXL fonctionne aussi, avec `--coin BXL` et sans cookie. Le minage
+fusionné avec Namecoin reste en solo.
+
+`sharing_test.py` vérifie les calculs, et `sharing_pool_test.py` les paiements
+sur un nœud BDLXS en regtest, redémarrage de la pool compris.
+
 ## Vérifications
 
 ```sh

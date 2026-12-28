@@ -10,6 +10,7 @@ the loopback: a relay makes it public.
 import argparse
 import asyncio
 import collections
+import http.client
 import json
 import os
 import secrets
@@ -20,7 +21,9 @@ from pathlib import Path
 
 OURS = Path(__file__).resolve().with_name("pool")
 sys.path.insert(0, str(OURS if OURS.is_dir() else Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
-from bitcoin_solo import DIFF_ONE, Core, Job, digest, validate_template, word  # noqa: E402
+from bitcoin_solo import DIFF_ONE, Core, Job, digest, output, validate_template, word  # noqa: E402
+
+from sharing import SCHEMES, Shares, split  # noqa: E402
 
 MAX_MINERS = 500
 IDLE = 600  # Without a share for that long, a miner gives its place when the pool is full
@@ -29,7 +32,9 @@ WINDOW = 600  # Seconds of shares used to estimate the hashrate
 MASK = 0x1fffe000
 UNITS = {"XEC": 100, "PPC": 10**6}
 # Seconds between two SHA-256d blocks. Peercoin mixes them with proof of stake, at no fixed pace.
-SPACING = {"BTC": 600, "NMC": 600, "BCH": 600, "XEC": 600, "DGB": 75}
+SPACING = {"BTC": 600, "NMC": 600, "BCH": 600, "XEC": 600, "DGB": 75, "BXL": 60}
+HRP = {"main": "bxl", "regtest": "rbxl"}
+CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def iso(at):
@@ -80,6 +85,64 @@ class Node(Core):
         raise ValueError("No template")
 
 
+class Bxl(Node):
+    """The node of BDLXS: no cookie, and it leaves addresses to its users."""
+
+    def request(self, method, params):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", "/", json.dumps(dict(method=method, params=params, id=1)))
+            reply = json.load(conn.getresponse())
+        finally:
+            conn.close()
+        if reply.get("error"):
+            if method == "submitblock" and "duplicate" in str(reply["error"]):
+                return "duplicate"
+            raise ValueError(f"{method}: {reply['error']}")
+        return reply["result"]
+
+    async def check(self):
+        if (await self.call("getblockchaininfo"))["chain"] != self.network:
+            raise ValueError("Unexpected network")
+
+    async def script(self, address):
+        return segwit(address, HRP[self.network])
+
+
+def segwit(address, prefix):
+    """The script of a version 0 segwit address (BIP 173)."""
+    if address not in (address.lower(), address.upper()) or not address.lower().startswith(prefix + "1"):
+        raise ValueError("Invalid payout address")
+    try:
+        data = [CHARSET.index(c) for c in address.lower()[len(prefix) + 1:]]
+    except ValueError:
+        raise ValueError("Invalid payout address") from None
+    check = 1
+    for value in [ord(c) >> 5 for c in prefix] + [0] + [ord(c) & 31 for c in prefix] + data:
+        top = check >> 25
+        check = (check & 0x1ffffff) << 5 ^ value
+        for i, part in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+            check ^= part if top >> i & 1 else 0
+    size = (len(data) - 7) * 5
+    number = 0
+    for value in data[1:-6]:
+        number = number << 5 | value
+    if check != 1 or data[0] or size // 8 not in (20, 32) or number & (1 << size % 8) - 1:
+        raise ValueError("Invalid payout address")
+    program = (number >> size % 8).to_bytes(size // 8, "big")
+    return bytes([0, len(program)]) + program
+
+
+class SharedJob(Job):
+    """Pays every miner of the pool."""
+
+    def pay(self, amount, payees):
+        paid = split(amount, payees)
+        work = {address: weight for address, _, weight in payees}
+        self.paid = {address: work[address] for address, *_ in paid}
+        return [output(value, script) for _, script, value in paid]
+
+
 class Miner:
     def __init__(self, writer):
         self.writer, self.active = writer, time.monotonic()
@@ -122,6 +185,37 @@ class Pool:
         self.main, self.aux, self.node = main, aux, main.node
         self.difficulty, self.public = args.difficulty, args.public
         self.miners, self.shares, self.rejected = {}, collections.deque(), 0
+        self.shared = None if args.scheme == "SOLO" else Shares(args.scheme, args.folder / "shares.json")
+
+    def block_difficulty(self, template):
+        return DIFF_ONE / int(template["target"], 16)
+
+    async def keep(self):
+        """Writes the shares to the disk, a crash loses a few seconds of them at most."""
+        while True:
+            await asyncio.sleep(5)
+            try:
+                if self.shared.dirty:
+                    self.shared.save()
+                if cached := self.node.usable():
+                    await self.shared.settle(self.node, cached["height"] - 1)
+            except Exception as e:
+                print("Shares:", repr(e)[:200], flush=True)
+
+    async def pay(self, job, block, block_hash):
+        height = job.template["height"]
+        accepted = await self.main.publish(height, block, block_hash)
+        if accepted and self.shared:
+            self.shared.close(height, block_hash, job.paid)
+            print(f"{self.shared.scheme} paid {len(job.paid)} miners", flush=True)
+            if self.shared.scheme == "PROP":
+                # No job may pay the same work twice. Miners get a new one, but not on the old block
+                try:
+                    await self.node.fetch()
+                except Exception as e:  # follow() will try again
+                    print("After our block:", repr(e)[:200], flush=True)
+                self.shared.round += 1
+        return accepted
 
     def make_room(self):
         """Disconnects the miner that has been idle for the longest time, if there is one."""
@@ -139,7 +233,7 @@ class Pool:
         key, extra, previous = Miner(writer), secrets.token_bytes(4), None
         self.miners[key] = None
         jobs, seen = collections.OrderedDict(), set()
-        subscribed, user, script, second, mask = False, None, None, None, 0
+        subscribed, user, address, script, second, mask = False, None, None, None, None, 0
         share_target = DIFF_ONE // self.difficulty
 
         def write(**message):
@@ -151,8 +245,13 @@ class Pool:
             # If the second node is stuck, go on with the first one alone
             other = self.aux.node.usable() if second else None
             child = Job(other, second, self.aux.fee, extra) if other else None
-            job = Job(template, script, self.main.fee, extra, child)
-            tips = job.previous, child and child.previous
+            if self.shared:
+                # Nobody has worked yet: the first miner to find a block gets it
+                payees = self.shared.payees(self.block_difficulty(template)) or [(address, script, 0.0)]
+                job = SharedJob(template, payees, self.main.fee, extra)
+            else:
+                job = Job(template, script, self.main.fee, extra, child)
+            tips = job.previous, child and child.previous, self.shared and self.shared.round
             clean, previous = previous != tips, tips
             if clean:
                 jobs.clear()
@@ -178,7 +277,7 @@ class Pool:
                 if bits & ~mask:
                     raise ValueError("Invalid version mask")
                 version = version & ~mask | bits
-            if not job.template["mintime"] <= timestamp <= time.time() + 7200:
+            if not job.template["mintime"] <= timestamp <= min(time.time() + 7200, job.template.get("maxtime", 2**32)):
                 raise ValueError("Invalid timestamp")
             work, block, proof = job.candidate(extra2.to_bytes(4, "big"), timestamp, nonce, version)
             if work > max(share_target, job.threshold()):
@@ -188,9 +287,12 @@ class Pool:
             seen.add(work)
             key.active = time.monotonic()
             self.shares.append((key.active, second is not None))
+            if self.shared:
+                self.shared.add(address, script, DIFF_ONE / max(share_target, job.threshold()),
+                                self.block_difficulty(job.template))
             found = []
             if block:
-                found.append(self.main.publish(job.template["height"], block, f"{work:064x}"))
+                found.append(self.pay(job, block, f"{work:064x}"))
             if proof:
                 header = job.aux_header
                 raw = header[:80] + proof + header[80:]
@@ -213,6 +315,7 @@ class Pool:
                     break
                 other = self.aux.node.cached if second else None
                 tips = cached and cached["previousblockhash"], other and other["previousblockhash"]
+                tips += (self.shared and self.shared.round,)
                 if user and (current is None or cached and (tips != current or now - sent >= 20)):
                     await refresh()
                     current, sent = tips, now
@@ -245,7 +348,7 @@ class Pool:
                             raise ValueError("Too many payout addresses")
                         payout = await self.node.script(addresses[0])
                         second = await self.aux.node.script(addresses[1]) if addresses[1:] else None
-                        script = payout
+                        address, script = addresses[0], payout
                         user, result = name, True
                         self.miners[key] = name
                     elif method == "mining.submit":
@@ -289,7 +392,8 @@ class Pool:
             "updated_at": iso(time.time()),
             "pool": {"hashrate": shares * self.difficulty * 2**32 / span,
                      "miners": len(set(payouts)), "workers": len(payouts),
-                     "fee_percent": 2, "payout_scheme": "SOLO", "blocks_found": len(ledger.blocks)},
+                     "fee_percent": 2, "payout_scheme": self.shared.scheme if self.shared else "SOLO",
+                     "blocks_found": len(ledger.blocks)},
             "network": network,
             "blocks": ledger.blocks[-20:][::-1],
         }
@@ -299,6 +403,19 @@ class Pool:
             out["stratum"] = [{"url": f"stratum+tcp://{self.public}", "region": "eu", "tls": False}]
         return out
 
+    def part(self, address):
+        """What a miner would get if the pool found the next block now."""
+        template = self.node.usable()
+        if not template or address not in self.shared.scripts:
+            return None
+        reward = template["coinbasevalue"] - sum(amount for amount, _ in template.get("required_outputs", []))
+        payees = self.shared.payees(self.block_difficulty(template))
+        paid = {a: value for a, _, value in split(reward - reward // 50, payees)} if payees else {}
+        work = {a: weight for a, _, weight in payees}
+        return {"address": address, "scheme": self.shared.scheme, "coin": self.node.symbol,
+                "share": work.get(address, 0) / (sum(work.values()) or 1),
+                "next_payment": paid.get(address, 0) / UNITS.get(self.node.symbol, 10**8)}
+
     async def http(self, reader, writer):
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
@@ -306,6 +423,8 @@ class Pool:
             chains = {PATH + chain.node.symbol.encode(): chain for chain in (self.main, self.aux) if chain}
             known = chains.get(path.split(b"?")[0])
             stats = self.stats(known) if known and method in (b"GET", b"HEAD") else None
+            if self.shared and path.startswith(PARTS):
+                known = stats = self.part(path[len(PARTS):].decode("ascii"))
             status = "200 OK" if stats else "503 Service Unavailable" if known else "404 Not Found"
             body = json.dumps(stats or {"error": "unavailable" if known else "not found"}).encode()
             writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
@@ -331,19 +450,21 @@ async def join(ledger, address):
 
 
 PATH = b"/api/v1/miningboard/"
+PARTS = b"/api/v1/shares/"
 BEGIN = time.monotonic()
 running = set()
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coin", choices=["BTC", "BCH", "XEC", "DGB", "PPC"], default="BTC")
+    parser.add_argument("--coin", choices=["BTC", "BCH", "XEC", "DGB", "PPC", "BXL"], default="BTC")
+    parser.add_argument("--scheme", choices=SCHEMES, default="SOLO", help="who a block pays")
     parser.add_argument("--nmc-rpc", type=int, help="Namecoin node, for merged mining with Bitcoin")
     parser.add_argument("--nmc-cookie", type=Path)
     parser.add_argument("--nmc-fee-address")
     parser.add_argument("--chain", choices=["main", "regtest"], default="main")
     parser.add_argument("--rpc", required=True, type=int)
-    parser.add_argument("--cookie", required=True, type=Path)
+    parser.add_argument("--cookie", type=Path, help="every coin but BXL")
     parser.add_argument("--fee-address", required=True)
     parser.add_argument("--folder", required=True, type=Path, help="keeps the blocks found")
     parser.add_argument("--port", type=int, default=3334)
@@ -351,7 +472,11 @@ async def main():
     parser.add_argument("--public", help="host:port shown to miners")
     parser.add_argument("--difficulty", type=int, default=2048)
     args = parser.parse_args()
-    node = Node(args.rpc, args.cookie, args.coin, args.chain)
+    if (args.cookie is None) != (args.coin == "BXL"):
+        raise ValueError("Every coin but BXL needs a cookie")
+    if args.scheme != "SOLO" and args.nmc_rpc:
+        raise ValueError("Merged mining is solo only")
+    node = (Bxl if args.coin == "BXL" else Node)(args.rpc, args.cookie, args.coin, args.chain)
     if args.coin != "BTC":
         await node.check()
     follow = [asyncio.create_task(node.follow())]
@@ -363,6 +488,8 @@ async def main():
         aux = Ledger(other, None, args.folder / "nmc")
         follow.append(asyncio.create_task(join(aux, args.nmc_fee_address)))
     pool = Pool(main_chain, aux, args)
+    if pool.shared:
+        follow.append(asyncio.create_task(pool.keep()))
     await node.template()
     stratum = await asyncio.start_server(pool.session, "127.0.0.1", args.port, limit=4096)
     http = await asyncio.start_server(pool.http, "127.0.0.1", args.http, limit=8192)
@@ -382,6 +509,8 @@ async def main():
         await asyncio.wait(running, timeout=30)
     for task in follow:
         task.cancel()
+    if pool.shared:
+        pool.shared.save()
 
 
 if __name__ == "__main__":

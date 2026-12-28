@@ -127,7 +127,7 @@ class Job:
         fee = reward // 50
         if fee < 546:
             raise ValueError("Fee below payout threshold")
-        outputs = [output(reward - fee, miner), output(fee, pool)]
+        outputs = [*self.pay(reward - fee, miner), output(fee, pool)]
         outputs.extend(output(amount, script) for amount, script in required)
         self.witness = template.get("default_witness_commitment")
         if self.witness:
@@ -139,6 +139,9 @@ class Job:
         self.branch = branch_for(template["transactions"])
         self.previous = bytes.fromhex(template["previousblockhash"])[::-1]
         self.target = int(template["target"], 16)
+
+    def pay(self, amount, miner):
+        return [output(amount, miner)]
 
     def threshold(self):
         return max(self.target, self.child.target) if self.child else self.target

@@ -30,7 +30,7 @@ def ready(http, coin):
     raise TimeoutError("pool")
 
 
-def run(coin):
+def run(coin, scheme):
     root = ROOT / ("solo-v3/daemons" if coin == "PPC" else "coins-v1")
     with contextlib.ExitStack() as stack:
         node, p2p = stack.enter_context(regtest(root, coin))
@@ -44,7 +44,7 @@ def run(coin):
         miner, fee = asyncio.run(prepare(node))
         kept, stratum, http = stack.enter_context(tempfile.TemporaryDirectory()), port(), port()
         pool = subprocess.Popen([
-            sys.executable, "-EBu", str(Path(__file__).with_name("solo_pool.py")), "--coin", coin, "--chain", "regtest",
+            sys.executable, "-EBu", str(Path(__file__).with_name("solo_pool.py")), "--coin", coin, "--scheme", scheme, "--chain", "regtest",
             "--rpc", str(node.port), "--cookie", str(node.cookie), "--fee-address", fee,
             "--folder", kept, "--port", str(stratum), "--http", str(http)])
         try:
@@ -66,7 +66,7 @@ def run(coin):
             stats = figures(http, coin)
             assert [b["height"] for b in stats["blocks"]] == [103, 102], stats
             assert stats["blocks"][0]["hash"] == call("getbestblockhash", []), stats
-            print("OK", coin, json.dumps(stats["network"]))
+            print("OK", coin, scheme, json.dumps(stats["network"]))
         finally:
             pool.terminate()
             pool.wait(40)
@@ -75,5 +75,7 @@ def run(coin):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("coins", nargs="*", default=["DGB", "PPC", "BCH", "XEC"])
-    for name in parser.parse_args().coins:
-        run(name)
+    parser.add_argument("--scheme", default="SOLO")
+    args = parser.parse_args()
+    for name in args.coins:
+        run(name, args.scheme)
