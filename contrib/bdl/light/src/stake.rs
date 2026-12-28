@@ -142,10 +142,13 @@ impl Stakes {
             .filter(|(id, _)| votes(id) >= quorum && 4 * votes(id) >= lists.len())
             .partition(|(id, _)| 2 * votes(id) > lists.len());
         // The stakes themselves cannot be checked here: a few nodes could invent a huge one
-        let weight = |list: &[(&Hash, &Proof)]| list.iter().map(|(_, p)| p.score).sum::<u64>();
-        if weight(&some) > weight(&sure) / MINORITY {
-            some.clear();
-        }
+        let mut room = sure.iter().map(|(_, p)| p.score).sum::<u64>() / MINORITY;
+        some.sort_by_key(|(id, p)| (p.score, **id));
+        some.retain(|(_, p)| {
+            let fits = p.score <= room;
+            room -= if fits { p.score } else { 0 };
+            fits
+        });
         sure.into_iter()
             .chain(some)
             .min_by(|a, b| chance(a.0, a.1).total_cmp(&chance(b.0, b.1)))
@@ -276,15 +279,16 @@ mod tests {
     #[test]
     fn a_minority_cannot_invent_a_winner() {
         let (real, fake, rare) = (proof(1_000_000, 1), proof(4_000_000_000, 2), proof(200_000, 3));
-        let wins = |odd: &Vec<u8>, mark: u8| {
+        let wins = |odd: &[Vec<u8>], mark: u8| {
             let mut stakes = Stakes::new();
             for group in 0..6 {
-                give(&mut stakes, group, &[&[real.clone()][..], if group < 3 { std::slice::from_ref(odd) } else { &[] }].concat());
+                give(&mut stakes, group, &[&[real.clone()][..], if group < 3 { odd } else { &[] }].concat());
             }
             (0..200).filter(|&i| stakes.winner(&[i; 32], 1000, 3) == Some(&[mark, mark][..])).count()
         };
-        assert_eq!((wins(&fake, 2), wins(&fake, 1)), (0, 200));
-        assert!((10..70).contains(&wins(&rare, 3)));
+        assert_eq!((wins(&[fake.clone()], 2), wins(&[fake.clone()], 1)), (0, 200));
+        // Nor can they push out a real proof that few nodes know
+        assert!(wins(&[rare.clone()], 3) > 10 && wins(&[rare.clone(), fake], 3) == wins(&[rare], 3));
     }
 
     #[test]

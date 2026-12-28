@@ -294,7 +294,8 @@ impl Net {
 
     fn headers(&self, peer: &Peer, mut data: &[u8]) -> io::Result<()> {
         let items = count(&mut data).filter(|&n| n <= MAX_HEADERS).ok_or_else(|| bad("headers"))?;
-        let live = *lock(&peer.synced);
+        // Our tip comes again with each new block, more than that means that we were late
+        let live = items <= 2 && *lock(&peer.synced);
         let (mut last, mut orphan, mut fresh) = (None, false, false);
         for _ in 0..items {
             let raw: Header = take(&mut data, 80).ok_or_else(|| bad("headers"))?.try_into().unwrap();
@@ -414,7 +415,10 @@ impl Net {
                     thread::spawn(move || {
                         let end = net.talk(id, address);
                         let met = lock(&net.peers).remove(&id).is_some();
-                        lock(&net.stakes).leave(group(address.ip()));
+                        let group = group(address.ip());
+                        if met && !lock(&net.peers).values().any(|p| p.group == group) {
+                            lock(&net.stakes).leave(group);
+                        }
                         if let Err(e) = end.as_ref().map_err(|e| e.kind()) {
                             if e == io::ErrorKind::InvalidData {
                                 eprintln!("{symbol} left {address}: {}", end.unwrap_err());
