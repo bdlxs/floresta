@@ -10,7 +10,7 @@ have it in the chain that they checked. Without that many nodes, it gives no wor
 
 On eCash, 32 % of each block goes to a fixed address and 10 % to a staker that changes with every
 block. The node collects the proofs of stake from its peers and computes this winner. Over 250 real
-blocks in December 2026 it was the paid one 240 times. A block that pays someone else is likely to
+blocks in December 2026 it was the paid one 240 times. It needs the proofs of 6 nodes first. A block that pays someone else is likely to
 be refused by the network, so about one block in 25 may be lost.
 
 What it cannot do: collect fees (0.04 % of the reward on Bitcoin Cash and 0.002 % on DigiByte when

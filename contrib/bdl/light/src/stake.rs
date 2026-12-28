@@ -117,7 +117,8 @@ impl Stakes {
     /// The script to pay in the block after this one.
     pub fn winner(&self, before: &Hash, time: u32, quorum: usize) -> Option<&[u8]> {
         let lists: Vec<_> = self.lists.values().filter(|(_, at)| at.elapsed() < FRESH).map(|(list, _)| list).collect();
-        if lists.len() < quorum {
+        // Some proofs are only known by half of the nodes: with few answers they would come and go
+        if lists.len() < 2 * quorum {
             return None;
         }
         let chance = |id: &Hash, proof: &Proof| {
@@ -131,7 +132,7 @@ impl Stakes {
             .filter(|(_, p)| p.since.is_none_or(|at| at + DELAY < time))
             .filter(|(id, _)| {
                 let votes = lists.iter().filter(|list| list.contains(*id)).count();
-                votes >= quorum && 3 * votes > lists.len()
+                votes >= quorum && 4 * votes >= lists.len()
             })
             .min_by(|a, b| chance(a.0, a.1).total_cmp(&chance(b.0, b.1)))
             .map(|(_, p)| p.script.as_slice())
@@ -242,7 +243,11 @@ mod tests {
         give(&mut stakes, 1, &[small.clone(), large.clone(), fake.clone()]);
         give(&mut stakes, 2, &[large.clone(), small.clone()]);
         assert_eq!(stakes.winner(&[5; 32], 1000, 3), None);
-        give(&mut stakes, 3, &[small.clone(), large.clone()]);
+        for group in 3..6 {
+            give(&mut stakes, group, &[small.clone(), large.clone()]);
+        }
+        assert_eq!(stakes.winner(&[5; 32], 1000, 3), None);
+        give(&mut stakes, 6, &[small.clone(), large.clone()]);
         assert_eq!(stakes.winner(&[5; 32], 1000, 3), Some(&[2, 2][..]));
         // Known by enough nodes, but too young
         stakes.start = Instant::now().checked_sub(2 * WARM).unwrap();

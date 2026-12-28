@@ -12,6 +12,8 @@ use crate::num::{Hash, sha256d, show};
 use crate::stake::{Order, Stakes};
 
 const WANTED: usize = 10;
+/// More on eCash, where the winner of each block depends on what the nodes know
+const WANTED_STAKES: usize = 14;
 const MAX_MESSAGE: usize = 2_000_000;
 const MAX_HEADERS: usize = 2000;
 /// Messages waiting for a node: a slower one is left
@@ -382,9 +384,9 @@ impl Net {
     }
 
     pub fn run(self: &Arc<Self>) {
-        let (seeds, port, symbol) = {
+        let (seeds, port, symbol, wanted) = {
             let chain = lock(&self.chain);
-            (chain.coin.seeds, chain.coin.port, chain.coin.symbol)
+            (chain.coin.seeds, chain.coin.port, chain.coin.symbol, if chain.coin.stakes() { WANTED_STAKES } else { WANTED })
         };
         let active: Arc<Mutex<HashMap<u64, SocketAddr>>> = Arc::default();
         let (mut id, mut seeded, mut beat, mut saved) = (0u64, None::<Instant>, Instant::now(), Instant::now());
@@ -394,7 +396,7 @@ impl Net {
         }
         loop {
             let busy: Vec<_> = lock(&active).values().copied().collect();
-            let need = if self.fixed.is_empty() { WANTED } else { self.fixed.len() };
+            let need = if self.fixed.is_empty() { wanted } else { self.fixed.len() };
             if self.fixed.is_empty() && self.connections() < 4 && seeded.is_none_or(|at| at.elapsed() > Duration::from_secs(300)) {
                 self.seed(seeds, port);
                 seeded = Some(Instant::now());
