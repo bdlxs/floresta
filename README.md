@@ -1,3 +1,13 @@
+> **BDL fork of [Floresta](https://github.com/getfloresta/Floresta), based on v0.10.0. Not an official release.**
+>
+> It adds what a solo mining pool needs: a mode that keeps every coin on disk and needs no Utreexo
+> peer, a transaction pool, `getblocktemplate` and `submitblock`, and a Stratum server
+> ([`contrib/bdl/solo_pool.py`](contrib/bdl/solo_pool.py)). [bdl-pool.com](https://bdl-pool.com) runs on it.
+> Mainnet mining is off by default. Nobody independent has audited these changes, and no mainnet
+> block has been found with them yet. Start with [`contrib/bdl/PHASE5.md`](contrib/bdl/PHASE5.md) (in French).
+>
+> Report problems with these changes here, not to the Floresta project.
+
 <div align="center">
   <h1>Floresta</h1>
 

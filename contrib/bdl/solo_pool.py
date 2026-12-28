@@ -18,7 +18,8 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
+OURS = Path(__file__).resolve().with_name("pool")
+sys.path.insert(0, str(OURS if OURS.is_dir() else Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
 from bitcoin_solo import DIFF_ONE, Core, Job, digest, validate_template, word  # noqa: E402
 
 MAX_MINERS = 500

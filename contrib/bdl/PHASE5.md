@@ -58,11 +58,13 @@ blocs 74 %.
 Floresta, et DGB, PPC, BCH ou XEC sur leur nœud officiel. Avec un nœud
 Namecoin, `ADRESSE_BTC+ADRESSE_NMC.nom` mine les deux chaînes à la fois ; si
 Namecoin s'arrête, Bitcoin continue. Un bloc trouvé est écrit sur disque
-avant son envoi. Les chiffres publics sont sur `/api/v1/miningboard/CODE`.
+avant son envoi. Le dossier `pool` contient le code des blocs, repris de
+https://github.com/bdlxs/bdlxs. Les chiffres publics sont sur `/api/v1/miningboard/CODE`.
 
 `solo_pool_test.py` (BTC et NMC) et `solo_pool_coins_test.py` (les autres) le
 vérifient en regtest : les nœuds officiels acceptent les blocs, et la
-récompense est partagée à 98 % et 2 %.
+récompense est partagée à 98 % et 2 %. Ces bancs attendent les démons de chaque
+monnaie dans `~/.local/lib/bdl-multipool`.
 
 ## Vérifications
 
@@ -80,7 +82,8 @@ Le troisième fait de même sans pont, avec des arrêts brutaux, et compare
 l'empreinte des pièces à celle de Core. Le dernier compare les frais des
 modèles à ceux des blocs réels du mainnet. `miner_trial.py` sert des
 modèles à blanc à de vrais mineurs, et `miner_probe.py` le vérifie avec un
-petit mineur logiciel. Aucune vraie machine ne l'a encore utilisé.
+petit mineur logiciel. Un Bitaxe y a miné 54 minutes le 28 décembre 2026 :
+435 parts acceptées, aucune refusée.
 
 ## Limites
 
@@ -90,5 +93,5 @@ petit mineur logiciel. Aucune vraie machine ne l'a encore utilisé.
   `AUDIT.md`. L'endurance d'une heure du mode sans pont a été interrompue.
 * Un bloc valide contenant une pièce hors de la fenêtre est refusé. Cela ne
   concerne pas les blocs issus de nos modèles.
-* Restent à faire : essais avec de vrais mineurs et audit par une personne
-  indépendante.
+* Aucune personne indépendante n'a audité ce code, et la pool n'a pas encore
+  trouvé de bloc sur le mainnet.
