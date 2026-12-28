@@ -1,0 +1,11 @@
+[Unit]
+Description=TLS certificate of the pools (door.py uses a new one at once)
+
+[Service]
+Type=oneshot
+Environment=CLOUDFLARE_DNS_API_TOKEN_FILE=%h/.config/bdl-multipool/cloudflare.token
+ExecStart=%h/.local/lib/bdl-shared-pool/lego run --accept-tos --server letsencrypt --dns cloudflare --dns.resolvers 1.1.1.1:53 --domains mine.bdl-pool.com --key-type EC256 --path %h/.config/bdl-multipool/tls
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=200M
+TimeoutStartSec=30min

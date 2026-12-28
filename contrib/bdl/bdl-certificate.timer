@@ -1,0 +1,10 @@
+[Unit]
+Description=Renews the TLS certificate of the pools when it is time
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=3h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -75,7 +75,12 @@ class Door:
         version = files["cert"], files["key"], Path(files["cert"]).stat().st_mtime_ns, Path(files["key"]).stat().st_mtime_ns
         if version != self.tls_from:
             context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            context.load_cert_chain(files["cert"], files["key"])
+            try:
+                context.load_cert_chain(files["cert"], files["key"])
+            except OSError:  # Half written, or damaged: the previous one still works
+                if not self.tls:
+                    raise
+                return self.tls
             self.tls, self.tls_from = context, version
         return self.tls
 

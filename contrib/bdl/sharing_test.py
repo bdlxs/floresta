@@ -190,6 +190,8 @@ class Sharing(unittest.TestCase):
                 self.assertEqual(await ask([hello], "one.test"), b"pool " + hello)
                 certificate("two.test")  # Renewed, without a restart
                 self.assertEqual(await ask([hello], "two.test"), b"pool " + hello)
+                Path(files[1]).write_text("damaged")  # The previous one still works
+                self.assertEqual(await ask([hello], "two.test"), b"pool " + hello)
                 self.assertEqual(await ask([hello]), b"pool " + hello)
                 await asyncio.sleep(.3)
                 self.assertEqual((front.waiting, front.miners, front.cpus), (0, 0, 0))
