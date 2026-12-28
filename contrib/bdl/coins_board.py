@@ -19,8 +19,12 @@ COINS = {
     "BCH": (39904, DATA / "bch/.cookie", 39763),
     "XEC": (39905, DATA / "xec/.cookie", 39764),
 }
+# HTTP ports of the PPLNS and PROP pools of each coin. Namecoin is merged with Bitcoin, in solo only.
+SHARED = {"BXL": (3351, 3352), "BTC": (3353, 3354), "PPC": (3355, 3356),
+          "DGB": (3357, 3358), "BCH": (3359, 3360), "XEC": (3361, 3362)}
 BARS, AVERAGE, PERIOD, KEEP = 20, 100, 10, 90
 board = {coin: {"coin": coin, "state": "waiting"} for coin in COINS}
+modes = {coin: [] for coin in [*COINS, "BXL"]}
 
 
 def ask(port, method, path, body=None, headers=None):
@@ -95,12 +99,35 @@ class Coin:
             time.sleep(PERIOD)
 
 
+def pool_mode(port, coin, scheme):
+    """A pool without a public address is not open yet."""
+    out = {"scheme": scheme, "state": "soon"}
+    try:
+        status, pool = ask(port, "GET", f"/api/v1/miningboard/{coin}")
+    except (OSError, ValueError, http.client.HTTPException):
+        return out
+    if status == 200 and pool["pool"]["payout_scheme"] == scheme:
+        out |= {k: pool["pool"][k] for k in ("workers", "hashrate", "blocks_found")}
+        if pool.get("stratum"):
+            out |= {"state": "open", "stratum": pool["stratum"][0]["url"]}
+    return out
+
+
+def follow_modes():
+    while True:
+        for coin in modes:
+            solo = [pool_mode(COINS[coin][2], coin, "SOLO")] if coin in COINS else []
+            modes[coin] = solo + [pool_mode(port, coin, scheme)
+                                  for port, scheme in zip(SHARED.get(coin, ()), ("PPLNS", "PROP"))]
+        time.sleep(PERIOD)
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 5
 
     def do_GET(self):
         known = self.path.split("?")[0] == "/api/v1/coins"
-        body = json.dumps({"coins": list(board.values())} if known else {"error": "not found"}).encode()
+        body = json.dumps({"coins": list(board.values()), "modes": modes} if known else {"error": "not found"}).encode()
         self.send_response(200 if known else 404)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "public, max-age=10" if known else "no-store")
@@ -116,4 +143,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     for name in COINS:
         threading.Thread(target=Coin(name).follow, daemon=True).start()
+    threading.Thread(target=follow_modes, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", 39752), Handler).serve_forever()
