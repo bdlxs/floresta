@@ -1,13 +1,13 @@
 //! bdl-sv2 KEY_FILE [--listen IP:PORT] [--pool IP:PORT]
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bdl_sv2::messages::*;
 use bdl_sv2::work::{Job, hex, login, reason, target, unhex};
@@ -221,9 +221,36 @@ impl Miner {
     }
 }
 
+/// A miner that must have finished by `end`, however slowly it sends.
+struct Hurry<'a> {
+    stream: &'a TcpStream,
+    end: Instant,
+}
+
+impl Read for Hurry<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Hurry<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// The first two messages. Returns the kind of channel, its request number, the name and the device.
 fn open(
-    stream: &mut TcpStream,
+    stream: &mut Hurry,
     out: &mut NoiseEncryptor,
     input: &mut NoiseDecryptor,
 ) -> io::Result<(bool, u32, String, String)> {
@@ -268,10 +295,10 @@ fn open(
 
 fn serve(mut stream: TcpStream, key: Keypair, pool: &str) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HELLO))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let (mut out, mut input) = noise::accept(&mut stream, key)?;
-    let (extended, request, name, device) = open(&mut stream, &mut out, &mut input)?;
+    let mut hurry = Hurry { stream: &stream, end: Instant::now() + HELLO };
+    let (mut out, mut input) = noise::accept(&mut hurry, key)?;
+    let (extended, request, name, device) = open(&mut hurry, &mut out, &mut input)?;
     let (user, password) = login(&name);
 
     let up = TcpStream::connect(pool)?;
@@ -417,4 +444,25 @@ fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_hello_has_an_end() {
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut slow = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        let (stream, _) = door.accept().unwrap();
+        thread::spawn(move || {
+            while slow.write_all(&[1]).is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let mut hurry = Hurry { stream: &stream, end: start + Duration::from_millis(200) };
+        assert!(hurry.read_exact(&mut [0; 1000]).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

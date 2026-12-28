@@ -235,8 +235,12 @@ class Sharing(unittest.TestCase):
             writer.close()
             table["routes"]["BXL"]["RANDOMX"] = behind.sockets[0].getsockname()[1]
             routes.write_text(json.dumps(table))
-            miners = [await login() for _ in range(door.MAX_CPUS)]
-            self.assertEqual([line for line, _ in miners], [b"work\n"] * door.MAX_CPUS)
+            for password in ("c=BXL,m=RANDOMX", "m=randomx,c=bxl"):
+                with self.assertRaises(ValueError):
+                    door.choose(password, table)
+            rush = await asyncio.gather(*(login() for _ in range(door.MAX_CPUS + 5)))
+            miners = [m for m in rush if m[0] == b"work\n"]
+            self.assertEqual(len(miners), door.MAX_CPUS)
             self.assertEqual(seen, [hello] * door.MAX_CPUS)
             refused, writer = await login()
             self.assertIn("Too many processors", json.loads(refused)["error"]["message"])
@@ -250,8 +254,12 @@ class Sharing(unittest.TestCase):
                 w.close()
             await asyncio.sleep(.3)
             self.assertEqual((front.cpus, front.miners, front.waiting), (0, 0, 0))
-            server.close()
             behind.close()
+            closed, writer = await login()
+            self.assertEqual(json.loads(closed)["error"]["message"], "Pool unavailable")
+            self.assertEqual(front.cpus, 0)
+            writer.close()
+            server.close()
 
         asyncio.run(run())
 

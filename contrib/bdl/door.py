@@ -37,7 +37,7 @@ def choose(password, table):
     asked = {k.lower(): v.upper() for k, v in re.findall(r"(?:^|[,;\s])([cCmM])=([A-Za-z0-9]{1,8})(?=$|[,;\s])", text)}
     coin, mode = asked.get("c", table["default"]), asked.get("m", "SOLO")
     port = table["routes"].get(coin, {}).get(mode)
-    if not port:
+    if not port or mode == "RANDOMX":  # Processors come in with "login", where they are counted
         raise ValueError(f"{coin} {mode} is not open")
     return port
 
@@ -127,7 +127,6 @@ class Door:
                 self.waiting -= 1
             if pool:
                 self.miners += 1
-                self.cpus += pool[2]
                 try:
                     copies = [asyncio.create_task(copy(reader, pool[1], SILENCE)),
                               asyncio.create_task(copy(pool[0], writer, None))]
@@ -160,8 +159,15 @@ class Door:
                 try:
                     if self.cpus >= MAX_CPUS:
                         raise ValueError("Too many processors here, try again later")
-                    port = choose("c=BXL,m=RANDOMX", json.loads(self.file.read_text()))
-                    pool = await asyncio.open_connection("127.0.0.1", port, limit=65536)
+                    port = json.loads(self.file.read_text())["routes"].get("BXL", {}).get("RANDOMX")
+                    if not port:
+                        raise ValueError("BXL RANDOMX is not open")
+                    self.cpus += 1  # Before the wait, or many could pass at once. The session gives it back
+                    try:
+                        pool = await asyncio.open_connection("127.0.0.1", port, limit=65536)
+                    except BaseException:
+                        self.cpus -= 1
+                        raise
                 except (ValueError, OSError) as e:
                     await answer(message, error={"code": -1, "message": str(e) if type(e) is ValueError else "Pool unavailable"})
                     return None
