@@ -8,12 +8,18 @@ The choice comes last in the handshake, so the door answers the beginning itself
 to the pool (started with --door, and reachable through the door only).
 
 XMRig speaks another protocol, that starts with "login": it always goes to BXL RANDOMX.
+
+The same port also takes, when ROUTES.json has them:
+- "tls": {"cert": "FILE", "key": "FILE"}: Stratum V1 over TLS. A renewed certificate is used at once.
+- "sv2": PORT of bdl-sv2, which translates Stratum V2 and comes back here.
 """
 import argparse
 import asyncio
 import json
 import re
 import secrets
+import socket
+import ssl
 from pathlib import Path
 
 from solo_pool import MASK, word
@@ -36,11 +42,71 @@ def choose(password, table):
     return port
 
 
+async def first_bytes(sock):
+    """What a new miner says first, left in place for whoever reads the connection."""
+    loop = asyncio.get_running_loop()
+    while True:
+        ready = loop.create_future()
+        loop.add_reader(sock, lambda: ready.done() or ready.set_result(None))
+        try:
+            await ready
+        finally:
+            loop.remove_reader(sock)
+        start = sock.recv(2, socket.MSG_PEEK)
+        if len(start) != 1:
+            return start
+        await asyncio.sleep(.05)
+
+
+def protocol(start):
+    if start == b"\x16\x03":
+        return "tls"
+    # The start of Stratum V2 is random. One time in 10,000 it looks like something else: the miner tries again
+    return "v1" if start[:1].isspace() or start[:1] == b"{" and start[1:] in (b'"', b" ") else "sv2"
+
+
 class Door:
     def __init__(self, file):
         self.file, self.waiting, self.miners, self.cpus = file, 0, 0, 0
+        self.tls = self.tls_from = None
 
-    async def session(self, reader, writer):
+    def secure(self, files):
+        """The TLS settings, read again when the certificate changes."""
+        version = files["cert"], files["key"], Path(files["cert"]).stat().st_mtime_ns, Path(files["key"]).stat().st_mtime_ns
+        if version != self.tls_from:
+            context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            context.load_cert_chain(files["cert"], files["key"])
+            self.tls, self.tls_from = context, version
+        return self.tls
+
+    async def welcome(self, sock):
+        """A new connection: finds out what the miner speaks."""
+        writer, loop = None, asyncio.get_running_loop()
+        if self.waiting >= MAX_WAITING or self.miners >= MAX_MINERS:
+            sock.close()
+            return
+        self.waiting += 1
+        try:
+            async with asyncio.timeout(HELLO):
+                start = await first_bytes(sock)
+                table = json.loads(self.file.read_text())
+                kind = protocol(start) if start else None
+                if not kind or kind != "v1" and kind not in table:
+                    return
+                reader = asyncio.StreamReader(limit=LINE)
+                context = self.secure(table["tls"]) if kind == "tls" else None
+                link = asyncio.StreamReaderProtocol(reader)
+                transport, _ = await loop.connect_accepted_socket(lambda: link, sock, ssl=context)
+                writer = asyncio.StreamWriter(transport, link, reader, loop)
+        except (OSError, ValueError, KeyError, TimeoutError):  # TLS errors are OSErrors
+            return
+        finally:
+            self.waiting -= 1
+            if not writer:
+                sock.close()
+        await self.session(reader, writer, table["sv2"] if kind == "sv2" else None)
+
+    async def session(self, reader, writer, direct=None):
         if self.waiting >= MAX_WAITING or self.miners >= MAX_MINERS:
             writer.close()
             return
@@ -48,7 +114,10 @@ class Door:
         pool = None
         try:
             try:
-                pool = await asyncio.wait_for(self.hello(reader, writer), HELLO)
+                if direct:
+                    pool = *await asyncio.open_connection("127.0.0.1", direct, limit=65536), False
+                else:
+                    pool = await asyncio.wait_for(self.hello(reader, writer), HELLO)
             finally:
                 self.waiting -= 1
             if pool:
@@ -138,10 +207,22 @@ async def main():
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
     choose("", json.loads(args.routes.read_text()))
-    server = await asyncio.start_server(Door(args.routes).session, "127.0.0.1", args.port, limit=LINE)
-    print("Door open on port", args.port, flush=True)
-    async with server:
-        await server.serve_forever()
+    door, sessions = Door(args.routes), set()
+    with socket.create_server(("127.0.0.1", args.port), backlog=100) as server:
+        server.setblocking(False)
+        print("Door open on port", args.port, flush=True)
+        while True:
+            try:
+                sock, _ = await asyncio.get_running_loop().sock_accept(server)
+            except OSError as e:  # Too many open files
+                print("Door:", repr(e)[:200], flush=True)
+                await asyncio.sleep(1)
+                continue
+            sock.setblocking(False)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            task = asyncio.create_task(door.welcome(sock))
+            sessions.add(task)
+            task.add_done_callback(sessions.discard)
 
 
 if __name__ == "__main__":

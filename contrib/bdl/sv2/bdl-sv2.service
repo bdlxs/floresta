@@ -1,0 +1,13 @@
+[Unit]
+Description=Stratum V2 for the pools
+
+[Service]
+ExecStart=%h/.local/lib/bdl-shared-pool/bdl-sv2 %h/.config/bdl-multipool/sv2.key
+Restart=always
+RestartSec=5
+MemoryMax=200M
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

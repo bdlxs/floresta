@@ -123,6 +123,83 @@ class Sharing(unittest.TestCase):
             self.assertEqual(board.rewards("ecash:q" + "a" * 41, "w")[0], 200)
             self.assertEqual(seen[-2:], list(board.SHARED["XEC"]))
 
+    def test_door_knows_what_miners_speak(self):
+        """V1, V1 over TLS and V2 on one port, and only what the settings allow."""
+        import json
+        import ssl
+        import subprocess
+
+        import door
+
+        for start, kind in ((b'{"', "v1"), (b"{ ", "v1"), (b"\n{", "v1"), (b"\x16\x03", "tls"), (b"{\x90", "sv2"), (b"\x02\x88", "sv2")):
+            self.assertEqual(door.protocol(start), kind, start)
+        folder = self.file.parent
+        files = [str(folder / name) for name in ("cert.pem", "key.pem")]
+
+        def certificate(name):
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                            "-days", "2", "-subj", "/CN=" + name, "-addext", "subjectAltName=DNS:" + name,
+                            "-out", files[0], "-keyout", files[1]], check=True, capture_output=True)
+
+        async def run():
+            routes, hello = folder / "routes.json", b'{"id":1,"method":"login","params":{}}\n'
+
+            async def pool(reader, writer):
+                writer.write(b"pool " + await reader.readline())
+                await reader.read()
+                writer.close()
+
+            behind = await asyncio.start_server(pool, "127.0.0.1", 0)
+            port = behind.sockets[0].getsockname()[1]
+            table = {"default": "BTC", "routes": {"BTC": {"SOLO": 1}, "BXL": {"RANDOMX": port}}}
+            routes.write_text(json.dumps(table))
+            front = door.Door(routes)
+            with door.socket.create_server(("127.0.0.1", 0)) as server:
+                server.setblocking(False)
+
+                async def accept():
+                    while True:
+                        sock, _ = await asyncio.get_running_loop().sock_accept(server)
+                        sock.setblocking(False)
+                        tasks.append(asyncio.create_task(front.welcome(sock)))
+
+                tasks = [asyncio.create_task(accept())]
+
+                async def ask(words, name=None):
+                    context = ssl.create_default_context(cafile=files[0]) if name else None
+                    reader, writer = await asyncio.open_connection(*server.getsockname(), ssl=context, server_hostname=name)
+                    try:
+                        for part in words:
+                            writer.write(part)
+                            await writer.drain()
+                            await asyncio.sleep(.1)
+                        return await asyncio.wait_for(reader.readline(), 5)
+                    except ConnectionError:
+                        return b""
+                    finally:
+                        writer.close()
+
+                certificate("one.test")
+                self.assertEqual(await ask([hello]), b"pool " + hello)
+                self.assertEqual(await ask([hello[:1], hello[1:]]), b"pool " + hello)  # In two parts
+                self.assertEqual(await ask([b"\x88\x01\n"]), b"")  # V2 is not open
+                with self.assertRaises(OSError):
+                    await ask([hello], "one.test")
+                routes.write_text(json.dumps(table | {"sv2": port, "tls": {"cert": files[0], "key": files[1]}}))
+                self.assertEqual(await ask([b"\x88\x01\n"]), b"pool \x88\x01\n")
+                self.assertEqual(await ask([hello], "one.test"), b"pool " + hello)
+                certificate("two.test")  # Renewed, without a restart
+                self.assertEqual(await ask([hello], "two.test"), b"pool " + hello)
+                self.assertEqual(await ask([hello]), b"pool " + hello)
+                await asyncio.sleep(.3)
+                self.assertEqual((front.waiting, front.miners, front.cpus), (0, 0, 0))
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            behind.close()
+
+        asyncio.run(run())
+
     def test_door_for_processors(self):
         """XMRig's own protocol goes to RandomX as it is, for a limited number of miners."""
         import json
