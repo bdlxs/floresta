@@ -15,6 +15,7 @@ const ALGO_BITS: u32 = 0xf00;
 pub enum Kind {
     Bch,
     Dgb,
+    Xec,
 }
 
 /// The fields of a header that the rules look at.
@@ -75,6 +76,13 @@ impl Coin {
                 stale: 1800,
                 odo: Mutex::new(None),
             },
+            "XEC" => Self {
+                kind: Kind::Xec,
+                symbol: "XEC",
+                protocol: 70016,
+                seeds: &["seed.bitcoinabc.org", "seeder.fabien.cash", "seeder.status.cash"],
+                ..Self::new("BCH", test)?
+            },
             _ => return None,
         })
     }
@@ -82,15 +90,15 @@ impl Coin {
     /// The version of the blocks that we make.
     pub fn version(&self) -> u32 {
         match self.kind {
-            Kind::Bch => 0x2000_0000,
             Kind::Dgb => 0x2000_0000 | SHA256D,
+            _ => 0x2000_0000,
         }
     }
 
     pub fn subsidy(&self, height: u32) -> u64 {
         match self.kind {
-            Kind::Bch => (50 * COIN).checked_shr(height / if self.test { 150 } else { 210_000 }).unwrap_or(0),
             Kind::Dgb => dgb_subsidy(height, self.test),
+            _ => (50 * COIN).checked_shr(height / if self.test { 150 } else { 210_000 }).unwrap_or(0),
         }
     }
 
@@ -100,20 +108,20 @@ impl Coin {
             return Some(0x207f_ffff);
         }
         match self.kind {
-            Kind::Bch => asert(past.first()?),
             Kind::Dgb => multishield(past, version & ALGO_BITS),
+            _ => asert(past.first()?),
         }
     }
 
     /// Whether every algorithm is there: one of them can be missing for a hundred blocks.
     pub fn enough(&self, past: &[Past]) -> bool {
-        self.kind == Kind::Bch || self.test || DGB_ALGOS.iter().all(|algo| past.iter().any(|p| p.version & ALGO_BITS == *algo))
+        self.kind != Kind::Dgb || self.test || DGB_ALGOS.iter().all(|algo| past.iter().any(|p| p.version & ALGO_BITS == *algo))
     }
 
     /// Expected hashes, to compare branches of the chain.
     pub fn work(&self, past: &[Past], bits: u32) -> f64 {
         let hashes = |bits| 2f64.powi(256) / Wide::from_bits(bits).map_or(f64::INFINITY, Wide::to_f64);
-        if self.kind == Kind::Bch || self.test {
+        if self.kind != Kind::Dgb || self.test {
             return hashes(bits);
         }
         // Every algorithm counts the same, whichever found the block
@@ -124,7 +132,7 @@ impl Coin {
     pub fn check_pow(&self, header: &[u8; 80], hash: &Hash, version: u32, time: u32, bits: u32) -> bool {
         let Some(target) = Wide::from_bits(bits) else { return false };
         let work = match (self.kind, version & ALGO_BITS) {
-            (Kind::Bch, _) | (_, SHA256D) => *hash,
+            (Kind::Bch | Kind::Xec, _) | (_, SHA256D) => *hash,
             (_, 0x000) => scrypt(header),
             (_, 0x600) => skein(header),
             (_, 0xe00) => {
@@ -141,24 +149,52 @@ impl Coin {
         Wide::from_hash(&work) <= target
     }
 
+    /// eCash: 32 % of each block goes to this address.
+    pub fn fund(&self, height: u32) -> Option<(u64, Vec<u8>)> {
+        let script = address::cash("ecash:prfhcnyqnl5cgrnmlfmms675w93ld7mvvqd0y8lz07", "ecash")?;
+        (self.kind == Kind::Xec).then(|| (self.subsidy(height) * 32 / 100, script))
+    }
+
+    /// Whether blocks also pay a winner among the stakers.
+    pub fn stakes(&self) -> bool {
+        self.kind == Kind::Xec && !self.test
+    }
+
     pub fn is_sha256d(&self, version: u32) -> bool {
-        self.kind == Kind::Bch || version & ALGO_BITS == SHA256D
+        self.kind != Kind::Dgb || version & ALGO_BITS == SHA256D
     }
 
     pub fn script(&self, text: &str) -> Option<Vec<u8>> {
         match (self.kind, self.test) {
             (Kind::Bch, test) => address::cash(text, if test { "bchreg" } else { "bitcoincash" }),
+            (Kind::Xec, test) => address::cash(text, if test { "ecregtest" } else { "ecash" }),
             (Kind::Dgb, false) => address::segwit(text, "dgb").or_else(|| address::base58(text, &[30], &[63, 5])),
             (Kind::Dgb, true) => address::segwit(text, "dgbrt").or_else(|| address::base58(text, &[126], &[140])),
         }
     }
 }
 
+/// eCash nodes refuse blocks that come too soon after the last ones: the target of a block that
+/// they receive now. `seen` holds when the last 17 headers came, newest first.
+pub fn real_time_bits(bits: u32, seen: &[u32], now: u32) -> Option<u32> {
+    const GAMMA: f64 = 0.927_719_333_629_999_6; // Of 7/6
+    let mut limit = Wide::from_bits(0x1d00_ffff)?.to_f64();
+    let target = Wide::from_bits(bits)?.to_f64();
+    for (blocks, span) in [(1, 150.0), (2, 600.0), (5, 2400.0), (11, 6000.0), (17, 9600.0)] {
+        let late = f64::from(now.saturating_sub(*seen.get(blocks - 1)?).max(1));
+        limit = limit.min(target * 6.0 * f64::powi(GAMMA, 6) * f64::powi(late / span, 5));
+    }
+    let size = (f64::log2(limit).max(0.0) as u32 / 8 + 1).max(4);
+    let word = (limit / f64::powi(256.0, size as i32 - 3)) as u32;
+    let out = if word >= 0x80_0000 { (word >> 8) | (size + 1) << 24 } else { word | size << 24 };
+    Some(out).filter(|&out| Wide::from_bits(out) < Wide::from_bits(bits) && word > 0)
+}
+
 pub fn block_hash(header: &[u8; 80]) -> Hash {
     sha256d(header)
 }
 
-/// Bitcoin Cash since November 2020: an exponential of how late the chain is (aserti3-2d).
+/// Bitcoin Cash and eCash since November 2020: an exponential of how late the chain is (aserti3-2d).
 fn asert(last: &Past) -> Option<u32> {
     let limit = Wide::from_bits(0x1d00_ffff)?;
     let height = i64::from(last.height.checked_sub(661_647)?);
@@ -237,13 +273,13 @@ mod tests {
     use crate::chain::replay;
 
     fn real(symbol: &str) -> (Coin, Value) {
-        let text = if symbol == "BCH" { include_str!("../start/bch.json") } else { include_str!("../start/dgb.json") };
+        let text = if symbol == "BCH" { include_str!("../start/bch.json") } else if symbol == "XEC" { include_str!("../start/xec.json") } else { include_str!("../start/dgb.json") };
         (Coin::new(symbol, false).unwrap(), serde_json::from_str(text).unwrap())
     }
 
     #[test]
     fn real_blocks_follow_the_rules() {
-        for symbol in ["BCH", "DGB"] {
+        for symbol in ["BCH", "DGB", "XEC"] {
             let (coin, headers) = real(symbol);
             println!("{}", replay(coin, &headers).unwrap());
         }
@@ -251,7 +287,7 @@ mod tests {
 
     #[test]
     fn changed_blocks_are_refused() {
-        for (symbol, algo) in [("BCH", "00"), ("DGB", "00"), ("DGB", "02"), ("DGB", "06"), ("DGB", "08"), ("DGB", "0e")] {
+        for (symbol, algo) in [("BCH", "00"), ("XEC", "00"), ("DGB", "00"), ("DGB", "02"), ("DGB", "06"), ("DGB", "08"), ("DGB", "0e")] {
             // The nonce, then the difficulty, of the last block
             for (at, name) in [(152, "proof of work"), (144, "difficulty")] {
                 let (coin, mut headers) = real(symbol);
@@ -268,10 +304,23 @@ mod tests {
     }
 
     #[test]
+    fn blocks_that_come_too_soon() {
+        // The official test: only the last block matters, and the limit stops at 115 seconds
+        let (limit, mut seen) = (0x1d00_ffff, [100_000; 17]);
+        seen[0] = 118_000;
+        let at = |late: u32| real_time_bits(limit, &seen, 118_000 + late).map(|bits| Wide::from_bits(bits).unwrap());
+        assert!(at(0) == at(1) && at(114).is_some() && at(115).is_none() && at(3600).is_none());
+        assert!((1..114).all(|late| at(late) < at(late + 1)));
+        assert_eq!(real_time_bits(limit, &seen[..16], 118_000), None);
+    }
+
+    #[test]
     fn rewards() {
         let (bch, dgb) = (Coin::new("BCH", false).unwrap(), Coin::new("DGB", false).unwrap());
         assert_eq!((bch.subsidy(839_999), bch.subsidy(840_000)), (625_000_000, 312_500_000));
         assert_eq!((dgb.subsidy(1_430_000), dgb.subsidy(24_814_461)), (107_850_000_000, 24_242_734_113));
+        let (amount, script) = Coin::new("XEC", false).unwrap().fund(900_000).unwrap();
+        assert_eq!((amount, crate::num::hex(&script).as_str()), (100_000_000, "a914d37c4c809fe9840e7bfa77b86bd47163f6fb6c6087"));
         assert_eq!((bch.subsidy(u32::MAX), dgb.subsidy(400_000_000)), (0, 0));
     }
 }

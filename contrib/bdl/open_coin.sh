@@ -12,7 +12,7 @@ case $COIN in
   # On our light node, see light/
   DGB) RPC=3386 BASE=3420 HTTP="3372 3357 3358" COOKIE=%h/.local/state/bdl-light-dgb/.cookie AFTER=bdl-light-dgb ;;
   BCH) RPC=3384 BASE=3430 HTTP="3373 3359 3360" COOKIE=%h/.local/state/bdl-light-bch/.cookie AFTER=bdl-light-bch ;;
-  XEC) RPC=39905 BASE=3440 HTTP="3374 3361 3362" ;;
+  XEC) RPC=3385 BASE=3440 HTTP="3374 3361 3362" COOKIE=%h/.local/state/bdl-light-xec/.cookie AFTER=bdl-light-xec ;;
   BXL) RPC=39736 BASE=3340 HTTP="0 3351 3352" COOKIE= AFTER=bdlxs ;;
   *) echo "Unknown coin $COIN"; exit 1 ;;
 esac

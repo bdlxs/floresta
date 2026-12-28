@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chain::{Chain, Header, Mined, Refusal, count, le32, take};
 use crate::num::{Hash, sha256d, show};
+use crate::stake::{Order, Stakes};
 
 const WANTED: usize = 10;
 const MAX_MESSAGE: usize = 2_000_000;
@@ -27,6 +28,8 @@ pub struct Peer {
     synced: Mutex<bool>,
     /// Answers in a row that don't join our chain
     lost: Mutex<u32>,
+    /// The proofs of stake that it still has to send, on eCash
+    order: Mutex<Order>,
 }
 
 impl Drop for Peer {
@@ -38,6 +41,7 @@ impl Drop for Peer {
 pub struct Net {
     pub chain: Mutex<Chain>,
     pub mined: Mutex<Mined>,
+    pub stakes: Mutex<Stakes>,
     peers: Mutex<HashMap<u64, Arc<Peer>>>,
     /// Known addresses, and the time before which to leave them alone
     book: Mutex<HashMap<SocketAddr, Instant>>,
@@ -96,6 +100,7 @@ impl Net {
         Self {
             chain: Mutex::new(chain),
             mined: Mutex::default(),
+            stakes: Mutex::new(Stakes::new()),
             peers: Mutex::default(),
             book: Mutex::default(),
             fixed,
@@ -154,6 +159,14 @@ impl Net {
         self.send(peer, "getheaders", &payload)
     }
 
+    fn ask_stakes(&self, peer: &Peer) -> io::Result<()> {
+        if !lock(&self.chain).coin.stakes() {
+            return Ok(());
+        }
+        lock(&peer.order).asked = true;
+        self.send(peer, "getavaproofs", &[])
+    }
+
     /// Talks to one node until it leaves or lies.
     fn talk(&self, id: u64, address: SocketAddr) -> io::Result<()> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(6))?;
@@ -169,6 +182,7 @@ impl Net {
             out,
             synced: Mutex::new(false),
             lost: Mutex::new(0),
+            order: Mutex::default(),
         });
         thread::spawn(move || {
             while let Ok(raw) = queue.recv() {
@@ -205,6 +219,7 @@ impl Net {
         lock(&self.peers).insert(id, peer.clone());
         self.send(&peer, "sendheaders", &[])?;
         self.ask_headers(&peer, None)?;
+        self.ask_stakes(&peer)?;
         if self.fixed.is_empty() {
             self.send(&peer, "getaddr", &[])?;
         }
@@ -241,6 +256,20 @@ impl Net {
                     }
                 }
                 Ok(())
+            }
+            "avaproofs" => {
+                let mut order = lock(&peer.order);
+                if order.asked {
+                    let request = lock(&self.stakes).list(&mut order, peer.group, data).ok_or_else(|| bad("avaproofs"))?;
+                    if let Some(request) = request {
+                        return self.send(peer, "avaproofsreq", &request);
+                    }
+                }
+                Ok(())
+            }
+            "avaproof" => {
+                let mut order = lock(&peer.order);
+                lock(&self.stakes).proof(&mut order, peer.group, data, unix()).ok_or_else(|| bad("avaproof"))
             }
             "getheaders" => self.send(peer, "headers", &[0]),
             "addr" => {
@@ -359,6 +388,7 @@ impl Net {
         };
         let active: Arc<Mutex<HashMap<u64, SocketAddr>>> = Arc::default();
         let (mut id, mut seeded, mut beat, mut saved) = (0u64, None::<Instant>, Instant::now(), Instant::now());
+        let mut beats = 0u32;
         for address in &self.fixed {
             lock(&self.book).insert(*address, Instant::now());
         }
@@ -392,10 +422,11 @@ impl Net {
             }
             if beat.elapsed() > Duration::from_secs(60) {
                 beat = Instant::now();
+                beats += 1;
                 let peers: Vec<_> = lock(&self.peers).values().cloned().collect();
                 for peer in peers {
                     // The headers come again too, in case an announcement was lost
-                    if self.send(&peer, "ping", &random().to_le_bytes()).and_then(|()| self.ask_headers(&peer, None)).is_err() {
+                    if self.send(&peer, "ping", &random().to_le_bytes()).and_then(|()| self.ask_headers(&peer, None)).and_then(|()| if beats % 5 == 0 { self.ask_stakes(&peer) } else { Ok(()) }).is_err() {
                         let _ = peer.stream.shutdown(Shutdown::Both);
                         eprintln!("{symbol} lost {}", peer.address);
                     }

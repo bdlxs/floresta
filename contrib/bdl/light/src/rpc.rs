@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::chain::{Chain, Header, Refusal, check_body, parent};
-use crate::coin::{Kind, block_hash};
+use crate::coin::{Kind, block_hash, real_time_bits};
 use crate::num::{Wide, hex, read_hash, show, unhex};
 use crate::p2p::{Net, lock, unix};
 
@@ -153,6 +153,16 @@ fn call(net: &Net, method: &str, params: &[Value]) -> Answer {
                 None => json!({"isvalid": false}),
             })
         }
+        "getstakingreward" => {
+            let (chain, stakes) = (lock(&net.chain), lock(&net.stakes));
+            let Some((hash, entry)) = text(0).and_then(read_hash).and_then(|h| Some((h, chain.get(&h)?))) else {
+                return error(-5, "Block not found");
+            };
+            match stakes.winner(&hash, entry.past().time, chain.coin.quorum) {
+                Some(script) => Ok(json!({"script": hex(script), "proofs": stakes.len()})),
+                None => error(-32603, "Unable to retrieve the staking reward winner"),
+            }
+        }
         "getblocktemplate" => template(net),
         "submitblock" => match text(0).and_then(unhex) {
             Some(raw) => submit(net, raw),
@@ -184,6 +194,19 @@ fn template(net: &Net) -> Answer {
     });
     if chain.coin.kind == Kind::Dgb {
         out["pow_algo"] = "sha256d".into();
+    }
+    if let Some((amount, script)) = chain.coin.fund(height) {
+        out["minerfund"] = json!({"script": hex(&script), "amount": amount});
+    }
+    if chain.coin.stakes() {
+        let stakes = lock(&net.stakes);
+        let Some(script) = stakes.winner(&chain.tip, past[0].time, chain.coin.quorum) else {
+            return error(-10, "The staking winner is not known yet");
+        };
+        out["stakingrewards"] = json!({"script": hex(script), "amount": chain.coin.subsidy(height) / 10});
+        let seen: Vec<u32> = chain.back(&chain.tip, 17).iter().map(|e| e.seen).collect();
+        let next = real_time_bits(past[0].bits, &seen, unix()).unwrap_or(bits);
+        out["rtt"] = json!({"nexttarget": format!("{next:08x}")});
     }
     Ok(out)
 }

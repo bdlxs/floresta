@@ -17,7 +17,9 @@ from solo_pool_coins_test import figures, ready
 from test_multi import DAEMONS, prepare
 
 from bitcoin_solo import Core, Job, digest
+from chains import validate_template
 
+ONLY = {"DGB": ["-algo=sha256d"], "XEC": ["-simplegbt=1", "-enablertt=0", "-enableminerfund=1"]}
 SAME = ("height", "previousblockhash", "bits", "target", "coinbasevalue", "mintime")
 
 
@@ -48,7 +50,7 @@ def official(coin):
         p2p = port()
         args = [ROOT / "coins-v1" / coin.lower() / DAEMONS[coin], "-regtest", "-listen=1", f"-bind=127.0.0.1:{p2p}",
                 "-connect=0", "-dnsseed=0", "-dbcache=64", "-par=1", f"-datadir={folder}", f"-rpcport={p2p + 1}"]
-        process = subprocess.Popen(args + ["-algo=sha256d"] * (coin == "DGB"), stdout=subprocess.DEVNULL)
+        process = subprocess.Popen(args + ONLY.get(coin, []), stdout=subprocess.DEVNULL)
         try:
             node = Core(p2p + 1, Path(folder) / "regtest/.cookie", coin, "regtest")
             until(lambda: node.request("getblockhash", [0]), "official node")
@@ -78,6 +80,8 @@ def same_template(node, ours):
     for key in SAME:
         assert mine[key] == theirs[key], (key, mine[key], theirs[key])
     assert mine["version"] & 0xf00 == theirs["version"] & 0xf00
+    assert mine.get("minerfund") == theirs.get("minerfund")
+    validate_template(mine, node.symbol, "regtest")
     return mine
 
 
@@ -96,6 +100,8 @@ def refusals(node, ours, script):
     submit = lambda raw: ours.request("submitblock", [raw.hex()])
     good = solved(template, script)
     assert submit(solved(template, script, coinbasevalue=template["coinbasevalue"] + 1)) == "bad-cb-amount"
+    if node.symbol == "XEC":
+        assert submit(solved(template, script, required_outputs=[])) == "policy-bad-miner-fund"
     assert submit(solved(template, script, height=template["height"] + 1)) == "bad-cb-height"
     assert submit(good[:-1] + b"\1") == "bad-txnmrklroot"
     assert submit(good[:4] + bytes(32) + good[36:]) == "prev-blk-not-found"
@@ -176,7 +182,7 @@ def run(binary, coin):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
-    parser.add_argument("coins", nargs="*", default=["BCH", "DGB"])
+    parser.add_argument("coins", nargs="*", default=["BCH", "DGB", "XEC"])
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Assertions required")

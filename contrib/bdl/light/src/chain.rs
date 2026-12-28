@@ -35,6 +35,8 @@ pub struct Entry {
     /// Groups of nodes that have this block in their chain, up to the quorum
     votes: Vec<u32>,
     own: Option<Instant>,
+    /// When it came to us, or the time that it gives if it came late
+    pub seen: u32,
 }
 
 impl Entry {
@@ -73,7 +75,7 @@ impl Chain {
             if i > 0 && parent(header) != chain.tip {
                 return Err("The starting headers don't follow each other".into());
             }
-            let entry = Entry { header: *header, height: height + i as u32, work: 0.0, votes: vec![], own: None };
+            let entry = Entry { header: *header, height: height + i as u32, work: 0.0, votes: vec![], own: None, seen: le32(&header[68..]) };
             chain.entries.insert(hash, entry);
             chain.tip = hash;
         }
@@ -168,8 +170,9 @@ impl Chain {
         if time > now + 7200 {
             return Err(Refusal::Early);
         }
+        let seen = if now.abs_diff(time) < 120 { now } else { time };
         let work = base + self.coin.work(&past, bits);
-        self.entries.insert(hash, Entry { header: *header, height, work, votes: vec![], own: None });
+        self.entries.insert(hash, Entry { header: *header, height, work, votes: vec![], own: None, seen });
         Ok(hash)
     }
 
@@ -274,7 +277,7 @@ pub fn count(data: &mut &[u8]) -> Option<usize> {
 /// Checks a block made from our template: a valid header and nothing but its coinbase.
 pub fn check_body(coin: &Coin, height: u32, raw: &[u8]) -> Result<(), &'static str> {
     let (header, body) = raw.split_at_checked(80).ok_or("short block")?;
-    let (txid, value, script) = coinbase(body).ok_or("only blocks made from our empty template are supported")?;
+    let (txid, outputs, script) = coinbase(body).ok_or("only blocks made from our empty template are supported")?;
     if txid != header[36..68] {
         return Err("bad-txnmrklroot");
     }
@@ -289,8 +292,11 @@ pub fn check_body(coin: &Coin, height: u32, raw: &[u8]) -> Result<(), &'static s
     if !script.starts_with(&push) || !(2..=100).contains(&script.len()) {
         return Err("bad-cb-height");
     }
-    if value > coin.subsidy(height) {
+    if outputs.iter().try_fold(0u64, |sum, (value, _)| sum.checked_add(*value)).is_none_or(|sum| sum > coin.subsidy(height)) {
         return Err("bad-cb-amount");
+    }
+    if coin.fund(height).is_some_and(|(value, script)| !outputs.iter().any(|o| o.0 >= value && o.1 == script)) {
+        return Err("policy-bad-miner-fund");
     }
     if body.len() < 101 {
         return Err("bad-txns-undersize");
@@ -298,8 +304,10 @@ pub fn check_body(coin: &Coin, height: u32, raw: &[u8]) -> Result<(), &'static s
     Ok(())
 }
 
-/// Identifier, total paid and input script of the only transaction.
-fn coinbase(body: &[u8]) -> Option<(Hash, u64, &[u8])> {
+type Outputs<'a> = Vec<(u64, &'a [u8])>;
+
+/// Identifier, outputs and input script of the only transaction.
+fn coinbase(body: &[u8]) -> Option<(Hash, Outputs<'_>, &[u8])> {
     let mut at = body;
     if count(&mut at)? != 1 {
         return None;
@@ -316,11 +324,11 @@ fn coinbase(body: &[u8]) -> Option<(Hash, u64, &[u8])> {
     let size = count(&mut at)?;
     let script = take(&mut at, size)?;
     take(&mut at, 4)?;
-    let mut total = 0u64;
+    let mut outputs = vec![];
     for _ in 0..count(&mut at)? {
-        total = total.checked_add(u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?))?;
+        let value = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
         let size = count(&mut at)?;
-        take(&mut at, size)?;
+        outputs.push((value, take(&mut at, size)?));
     }
     let inner = &start[..start.len() - at.len()];
     if witness {
@@ -331,7 +339,7 @@ fn coinbase(body: &[u8]) -> Option<(Hash, u64, &[u8])> {
         take(&mut at, 32)?;
     }
     let lock = take(&mut at, 4)?;
-    at.is_empty().then(|| (crate::num::sha256d(&[version, inner, lock].concat()), total, script))
+    at.is_empty().then(|| (crate::num::sha256d(&[version, inner, lock].concat()), outputs, script))
 }
 
 /// Blocks that we found and that some node may still miss.

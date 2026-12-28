@@ -23,6 +23,7 @@ OURS = Path(__file__).resolve().with_name("pool")
 sys.path.insert(0, str(OURS if OURS.is_dir() else Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
 from bitcoin_solo import DIFF_ONE, Core, Job, digest, output, validate_template, word  # noqa: E402
 
+from chains import target_for  # noqa: E402
 from sharing import SCHEMES, Shares, split  # noqa: E402
 
 MAX_MINERS = 500
@@ -191,7 +192,8 @@ class Pool:
         self.shared = None if args.scheme == "SOLO" else Shares(args.scheme, args.folder / "shares.json")
 
     def block_difficulty(self, template):
-        return DIFF_ONE / int(template["target"], 16)
+        # Not the target, which eCash lowers for a while after each block
+        return DIFF_ONE / target_for(template["bits"])
 
     async def keep(self):
         """Writes the shares to the disk, a crash loses a few seconds of them at most."""
@@ -394,7 +396,7 @@ class Pool:
         shares = sum(first or merged for _, merged in self.shares)
         names = [name.split(".", 1)[0].split("+") for name in self.miners.values() if name]
         payouts = [name[0 if first else 1] for name in names if first or name[1:]]
-        difficulty = DIFF_ONE / int(template["target"], 16)
+        difficulty = self.block_difficulty(template)
         span = max(60, min(WINDOW, now - BEGIN))
         fees = sum(tx["fee"] for tx in template["transactions"])
         network = {"difficulty": difficulty, "height": template["height"] - 1,

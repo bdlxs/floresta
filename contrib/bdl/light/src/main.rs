@@ -10,6 +10,7 @@ mod p2p;
 mod pow;
 mod qubit;
 mod rpc;
+mod stake;
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -19,8 +20,8 @@ use std::{env, fs, process};
 use coin::Coin;
 use serde_json::Value;
 
-const USAGE: &str = "bdl-light --coin BCH|DGB --folder DIR --rpc PORT [--chain main|regtest] [--start FILE] [--peer HOST:PORT]...
-bdl-light --coin BCH|DGB --check FILE";
+const USAGE: &str = "bdl-light --coin BCH|DGB|XEC --folder DIR --rpc PORT [--chain main|regtest] [--start FILE] [--peer HOST:PORT]...
+bdl-light --coin BCH|DGB|XEC --check FILE";
 
 fn main() {
     if let Err(why) = start() {
@@ -59,6 +60,7 @@ fn start() -> Result<(), String> {
         (None, _) if test => return Err("--start is needed on regtest".into()),
         (None, coin::Kind::Bch) => include_str!("../start/bch.json").into(),
         (None, coin::Kind::Dgb) => include_str!("../start/dgb.json").into(),
+        (None, coin::Kind::Xec) => include_str!("../start/xec.json").into(),
     };
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let chain = chain::Chain::load(coin, &parse(&text)?, Some(folder.join("headers.json")))?;

@@ -1,12 +1,17 @@
 # bdl-light
 
-A small mining node for Bitcoin Cash and DigiByte, for machines that cannot run their full nodes.
+A small mining node for Bitcoin Cash, DigiByte and eCash, for machines that cannot run their full nodes.
 It uses about 4 MB of memory and is ready a few seconds after its start.
 
 It keeps the last 3000 headers and mines empty blocks. It checks the difficulty, the time and the
 proof of work of every header itself, for the five algorithms of DigiByte too. It does not check
 transactions: a block becomes the tip once 3 full nodes on different networks (4 for DigiByte)
 have it in the chain that they checked. Without that many nodes, it gives no work.
+
+On eCash, 32 % of each block goes to a fixed address and 10 % to a staker that changes with every
+block. The node collects the proofs of stake from its peers and computes this winner. Over 250 real
+blocks in December 2026 it was the paid one 240 times. A block that pays someone else is likely to
+be refused by the network, so about one block in 25 may be lost.
 
 What it cannot do: collect fees (0.04 % of the reward on Bitcoin Cash and 0.002 % on DigiByte when
 measured in December 2026), serve wallets, or resist someone who controls enough of the nodes that
