@@ -1,9 +1,12 @@
 """Unit tests of sharing.py, and the addresses of BDLXS."""
+import argparse
 import asyncio
 import random
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sharing import DEPTH, MINIMUM, ROOM, Shares, split
 
@@ -74,6 +77,66 @@ class Sharing(unittest.TestCase):
         asyncio.run(again.settle(Chain(), 7 + DEPTH))
         self.assertEqual(again.weights(1000), {"a": 35, "b": 10, "c": 1})
         self.assertEqual(again.rounds, [])
+
+    def test_old_splits_are_refused(self):
+        """A miner can't stay on a job that pays it better while it earns new shares."""
+        import solo_pool
+        from miner_probe import Miner
+
+        class Node:
+            symbol, network = "BXL", "regtest"
+            cached = dict(version=0x20000000, previousblockhash="11" * 32, transactions=[], height=500,
+                          coinbasevalue=50 * 10**8, bits="1b00ffff", curtime=int(time.time()), mintime=0,
+                          target=f"{0xffff << 192:064x}")
+
+            def usable(self):
+                return self.cached
+
+            async def template(self):
+                return self.cached
+
+            async def script(self, address):
+                return bytes([0, 20]) + address[:1].encode() * 20
+
+        class Fee:
+            node, fee, blocks = Node(), bytes(22), []
+
+        def scenario(port):
+            def fresh(miner):
+                old = miner.job[0]
+                while miner.job[0] == old:
+                    miner.read()
+
+            def answer(miner, share):
+                return (miner.call("mining.submit", *share)["error"] or [0])[0]
+
+            a, b = (Miner("127.0.0.1", port, name) for name in ("a.x", "b.x"))
+            alone, other = b.share("00000001"), a.share("00000001")  # b's job pays only b
+            self.assertIn("62" * 20, b.job[3])
+            self.assertEqual(answer(a, other), 0)
+            fresh(b)
+            self.assertTrue(b.job[8])
+            self.assertNotIn("62" * 20, b.job[3])  # Only a has worked
+            self.assertEqual(answer(b, alone), 21)
+            first, second = b.share("00000002"), b.share("00000003")
+            fresh(b)
+            self.assertFalse(b.job[8])
+            self.assertEqual(answer(b, first), 0)  # It has just been replaced
+            time.sleep(solo_pool.GRACE + .1)
+            self.assertEqual(answer(b, second), 21)
+            self.assertEqual(answer(b, b.share("00000004")), 0)
+
+        async def run():
+            args = argparse.Namespace(difficulty=1e-5, public=None, scheme="PROP", folder=self.file.parent)
+            pool = solo_pool.Pool(Fee(), None, args)
+            server = await asyncio.start_server(pool.session, "127.0.0.1", 0)
+            async with server:
+                await asyncio.to_thread(scenario, server.sockets[0].getsockname()[1])
+                self.assertEqual(set(pool.shared.parts[0]), {"a", "b"})
+                self.assertAlmostEqual(pool.shared.parts[0]["b"] / pool.shared.parts[0]["a"], 2)
+
+        with mock.patch.multiple(solo_pool, REFRESH=2, GRACE=.5):
+            asyncio.run(asyncio.wait_for(run(), 40))
 
     def test_addresses(self):
         from solo_pool import segwit

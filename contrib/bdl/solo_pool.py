@@ -28,6 +28,8 @@ from sharing import SCHEMES, Shares, split  # noqa: E402
 MAX_MINERS = 500
 IDLE = 600  # Without a share for that long, a miner gives its place when the pool is full
 MAX_SEEN = 100_000
+REFRESH = 20  # Seconds between two jobs on the same block
+GRACE = 5  # Shared blocks: how long the job before the last one is still accepted
 WINDOW = 600  # Seconds of shares used to estimate the hashrate
 MASK = 0x1fffe000
 UNITS = {"XEC": 100, "PPC": 10**6}
@@ -140,6 +142,7 @@ class SharedJob(Job):
         paid = split(amount, payees)
         work = {address: weight for address, _, weight in payees}
         self.paid = {address: work[address] for address, *_ in paid}
+        self.paid_for = sum(work.values())  # Nothing when nobody had worked yet
         return [output(value, script) for _, script, value in paid]
 
 
@@ -234,7 +237,7 @@ class Pool:
         self.miners[key] = None
         jobs, seen = collections.OrderedDict(), set()
         subscribed, user, address, script, second, mask = False, None, None, None, None, 0
-        share_target = DIFF_ONE // self.difficulty
+        share_target, sent = DIFF_ONE // self.difficulty, 0
 
         def write(**message):
             writer.write(json.dumps(message).encode() + b"\n")
@@ -256,7 +259,7 @@ class Pool:
             if clean:
                 jobs.clear()
                 seen.clear()
-            elif len(jobs) >= 8:
+            elif len(jobs) >= (2 if self.shared else 8):
                 jobs.popitem(last=False)
             jobs[job.id] = job
             if clean:
@@ -269,6 +272,9 @@ class Pool:
                 raise ValueError("Unauthorized worker")
             job = jobs.get(params[1])
             if job is None:
+                raise ValueError("Stale job")
+            if self.shared and job.id != next(reversed(jobs)) and time.monotonic() - sent > GRACE:
+                # Otherwise a miner could stay on an old split that pays it better
                 raise ValueError("Stale job")
             extra2, timestamp, nonce = map(word, params[2:5])
             version = job.template["version"]
@@ -288,6 +294,8 @@ class Pool:
             key.active = time.monotonic()
             self.shares.append((key.active, second is not None))
             if self.shared:
+                if not job.paid_for and not block:
+                    self.shared.round += 1  # First share: the jobs that pay a single miner are over
                 self.shared.add(address, script, DIFF_ONE / max(share_target, job.threshold()),
                                 self.block_difficulty(job.template))
             found = []
@@ -308,7 +316,7 @@ class Pool:
             return True
 
         try:
-            current, started, sent = None, time.monotonic(), 0
+            current, started = None, time.monotonic()
             while True:
                 now, cached = time.monotonic(), self.node.cached
                 if user is None and now - started > 20:
@@ -316,7 +324,7 @@ class Pool:
                 other = self.aux.node.cached if second else None
                 tips = cached and cached["previousblockhash"], other and other["previousblockhash"]
                 tips += (self.shared and self.shared.round,)
-                if user and (current is None or cached and (tips != current or now - sent >= 20)):
+                if user and (current is None or cached and (tips != current or now - sent >= REFRESH)):
                     await refresh()
                     current, sent = tips, now
                     await asyncio.wait_for(writer.drain(), 5)
