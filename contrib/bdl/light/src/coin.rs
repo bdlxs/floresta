@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use crate::address;
 use crate::num::{Hash, Wide, sha256d};
 use crate::pow::{Odo, scrypt, skein};
+use crate::qubit::qubit;
 
 const COIN: u64 = 100_000_000;
 const DGB_ALGOS: [u32; 5] = [0x000, 0x200, 0x600, 0x800, 0xe00];
@@ -68,7 +69,7 @@ impl Coin {
                 protocol: 70017,
                 seeds: &["seed.digibyte.io", "seed.diginode.tools", "seed.digibyte.link", "seed.aroundtheblock.app",
                     "seed.tuyul.cc"],
-                // One more than Bitcoin Cash, because Qubit is not computed
+                // One more than Bitcoin Cash, whose blocks cost far more to make
                 quorum: if test { 1 } else { 4 },
                 depth: 61,
                 stale: 1800,
@@ -120,7 +121,6 @@ impl Coin {
         (each.iter().sum::<f64>() / 5.0).exp()
     }
 
-    /// False only when the proof of work is wrong. Qubit is not computed: the quorum of nodes covers it.
     pub fn check_pow(&self, header: &[u8; 80], hash: &Hash, version: u32, time: u32, bits: u32) -> bool {
         let Some(target) = Wide::from_bits(bits) else { return false };
         let work = match (self.kind, version & ALGO_BITS) {
@@ -135,7 +135,7 @@ impl Coin {
                 }
                 odo.as_ref().unwrap().hash(header)
             }
-            (_, 0x800) => return true,
+            (_, 0x800) => qubit(header),
             _ => return false,
         };
         Wide::from_hash(&work) <= target
@@ -251,18 +251,18 @@ mod tests {
 
     #[test]
     fn changed_blocks_are_refused() {
-        for symbol in ["BCH", "DGB"] {
+        for (symbol, algo) in [("BCH", "00"), ("DGB", "00"), ("DGB", "02"), ("DGB", "06"), ("DGB", "08"), ("DGB", "0e")] {
             // The nonce, then the difficulty, of the last block
             for (at, name) in [(152, "proof of work"), (144, "difficulty")] {
                 let (coin, mut headers) = real(symbol);
                 let list = headers["headers"].as_array_mut().unwrap();
-                let index = list.iter().rposition(|h| &h.as_str().unwrap()[2..4] != "08").unwrap();
+                let index = list.iter().rposition(|h| h.as_str().unwrap()[2..4] == *algo).unwrap();
                 list.truncate(index + 1);
                 let mut text = list[index].as_str().unwrap().to_string();
                 let other = if &text[at..at + 2] == "11" { "12" } else { "11" };
                 text.replace_range(at..at + 2, other);
                 list[index] = json!(text);
-                assert!(replay(coin, &headers).unwrap_err().contains(name), "{symbol} {name}");
+                assert!(replay(coin, &headers).unwrap_err().contains(name), "{symbol} {algo} {name}");
             }
         }
     }

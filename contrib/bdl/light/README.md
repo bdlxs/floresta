@@ -4,7 +4,7 @@ A small mining node for Bitcoin Cash and DigiByte, for machines that cannot run 
 It uses about 4 MB of memory and is ready a few seconds after its start.
 
 It keeps the last 3000 headers and mines empty blocks. It checks the difficulty, the time and the
-proof of work of every header itself (all DigiByte algorithms but Qubit). It does not check
+proof of work of every header itself, for the five algorithms of DigiByte too. It does not check
 transactions: a block becomes the tip once 3 full nodes on different networks (4 for DigiByte)
 have it in the chain that they checked. Without that many nodes, it gives no work.
 

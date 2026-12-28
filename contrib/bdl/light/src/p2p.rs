@@ -1,7 +1,8 @@
 //! Connections to full nodes. Each one only announces a block once it has checked all of it.
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,16 +12,27 @@ use crate::num::{Hash, sha256d, show};
 
 const WANTED: usize = 10;
 const MAX_MESSAGE: usize = 2_000_000;
+const MAX_HEADERS: usize = 2000;
+/// Messages waiting for a node: a slower one is left
+const QUEUE: usize = 64;
 const AGENT: &str = "/light-miner:0.1.0/";
 
 pub struct Peer {
     address: SocketAddr,
     group: u32,
-    stream: Mutex<TcpStream>,
+    stream: TcpStream,
+    /// Its own thread writes, so a slow node never holds back the others
+    out: SyncSender<Vec<u8>>,
     /// It has no more headers to give
     synced: Mutex<bool>,
     /// Answers in a row that don't join our chain
     lost: Mutex<u32>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
 }
 
 pub struct Net {
@@ -110,7 +122,10 @@ impl Net {
         raw.extend((payload.len() as u32).to_le_bytes());
         raw.extend(&sha256d(payload)[..4]);
         raw.extend(payload);
-        lock(&peer.stream).write_all(&raw)
+        peer.out.try_send(raw).map_err(|_| {
+            let _ = peer.stream.shutdown(Shutdown::Both);
+            io::Error::new(io::ErrorKind::TimedOut, "too slow")
+        })
     }
 
     fn receive(&self, stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
@@ -145,12 +160,23 @@ impl Net {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(Duration::from_secs(15)))?;
         stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let (out, queue) = sync_channel::<Vec<u8>>(QUEUE);
+        let mut writer = stream.try_clone()?;
         let peer = Arc::new(Peer {
             address,
             group: group(address.ip()),
-            stream: Mutex::new(stream.try_clone()?),
+            stream: stream.try_clone()?,
+            out,
             synced: Mutex::new(false),
             lost: Mutex::new(0),
+        });
+        thread::spawn(move || {
+            while let Ok(raw) = queue.recv() {
+                if writer.write_all(&raw).is_err() {
+                    let _ = writer.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
         });
         let mut hello = self.protocol.to_le_bytes().to_vec();
         hello.extend([0; 8]);
@@ -196,7 +222,8 @@ impl Net {
     fn answer(&self, peer: &Peer, name: &str, payload: &[u8]) -> io::Result<()> {
         let mut data = payload;
         match name {
-            "ping" => self.send(peer, "pong", payload),
+            "ping" if payload.len() == 8 => self.send(peer, "pong", payload),
+            "ping" => Err(bad("ping")),
             "headers" => self.headers(peer, data),
             "inv" => {
                 let items = count(&mut data).ok_or_else(|| bad("inv"))?;
@@ -235,7 +262,7 @@ impl Net {
     }
 
     fn headers(&self, peer: &Peer, mut data: &[u8]) -> io::Result<()> {
-        let items = count(&mut data).ok_or_else(|| bad("headers"))?;
+        let items = count(&mut data).filter(|&n| n <= MAX_HEADERS).ok_or_else(|| bad("headers"))?;
         let (mut last, mut orphan, mut fresh) = (None, false, false);
         for _ in 0..items {
             let raw: Header = take(&mut data, 80).ok_or_else(|| bad("headers"))?.try_into().unwrap();
@@ -258,9 +285,8 @@ impl Net {
         if let Some(hash) = last {
             let mut chain = lock(&self.chain);
             chain.vote(&hash, peer.group);
-            if chain.select() {
-                chain.prune();
-            }
+            chain.select();
+            chain.prune();
         }
         if orphan {
             // We may lack a few headers, but some nodes follow another branch forever
@@ -277,13 +303,9 @@ impl Net {
         Ok(())
     }
 
-    /// Sends a block to every node at once. Returns how many got it.
+    /// Sends a block to every node at once. Returns to how many.
     pub fn publish(&self, raw: &[u8]) -> usize {
-        let peers: Vec<_> = lock(&self.peers).values().cloned().collect();
-        thread::scope(|scope| {
-            let sent: Vec<_> = peers.iter().map(|p| scope.spawn(|| self.send(p, "block", raw).is_ok())).collect();
-            sent.into_iter().map(|s| s.join().unwrap_or(false)).filter(|&ok| ok).count()
-        })
+        lock(&self.peers).values().filter(|p| self.send(p, "block", raw).is_ok()).count()
     }
 
     /// Asks every node for its chain, which tells whether it accepted our block.
@@ -374,7 +396,7 @@ impl Net {
                 for peer in peers {
                     // The headers come again too, in case an announcement was lost
                     if self.send(&peer, "ping", &random().to_le_bytes()).and_then(|()| self.ask_headers(&peer, None)).is_err() {
-                        let _ = lock(&peer.stream).shutdown(std::net::Shutdown::Both);
+                        let _ = peer.stream.shutdown(Shutdown::Both);
                         eprintln!("{symbol} lost {}", peer.address);
                     }
                 }
@@ -409,5 +431,49 @@ mod tests {
             assert!(!public(ip(text)), "{text}");
         }
         assert!(!public(ip("::")));
+    }
+
+    /// A node that says hello, then sends `extra` and never reads again.
+    fn rude(extra: &[(&str, Vec<u8>)]) -> (Arc<Net>, thread::JoinHandle<io::Result<()>>, TcpStream) {
+        let coin = crate::coin::Coin::new("BCH", true).unwrap();
+        let start = serde_json::json!({"height": 0, "headers": ["00".repeat(80)]});
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = door.local_addr().unwrap();
+        let net = Arc::new(Net::new(Chain::load(coin, &start, None).unwrap(), vec![address]));
+        let talk = thread::spawn({
+            let net = net.clone();
+            move || net.talk(1, address)
+        });
+        let (mut far, _) = door.accept().unwrap();
+        for (name, payload) in [("version", vec![0; 90]), ("verack", vec![])].iter().chain(extra) {
+            let mut raw = net.magic.to_vec();
+            raw.extend(name.bytes().chain([0; 12]).take(12));
+            raw.extend((payload.len() as u32).to_le_bytes());
+            raw.extend(&sha256d(payload)[..4]);
+            raw.extend(payload);
+            far.write_all(&raw).unwrap();
+        }
+        (net, talk, far)
+    }
+
+    #[test]
+    fn rude_nodes_are_left() {
+        let many = [&[253, 0xd1, 7][..], &[0; 81 * 2001]].concat(); // 2001 headers
+        for (extra, why) in [(("ping", vec![0; 100_000]), "ping"), (("headers", many), "headers")] {
+            let (_net, talk, _far) = rude(&[extra]);
+            assert_eq!(talk.join().unwrap().unwrap_err().to_string(), why);
+        }
+    }
+
+    #[test]
+    fn a_node_that_reads_nothing_holds_nobody_back() {
+        let (net, talk, _far) = rude(&[]);
+        while net.connections() == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        let sent = (0..500).take_while(|_| net.publish(&vec![0; 1_000_000]) == 1).count();
+        assert!(sent < 500 && start.elapsed() < Duration::from_secs(10), "{sent}");
+        assert!(talk.join().unwrap().is_err());
     }
 }

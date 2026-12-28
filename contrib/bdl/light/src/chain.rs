@@ -14,6 +14,8 @@ pub type Header = [u8; 80];
 
 /// Headers kept behind the tip, for reorganizations and for the figures of the pool
 const KEEP: usize = 3000;
+/// Headers kept at most before the unconfirmed branches go
+const MOST: usize = 60_000;
 /// How long we mine on our own block while the network has not confirmed it
 const OWN: Duration = Duration::from_secs(20);
 
@@ -214,11 +216,15 @@ impl Chain {
         moved
     }
 
-    /// Forgets what is far behind the tip.
+    /// Forgets what is far behind the tip, and the other branches if someone floods us with them.
     pub fn prune(&mut self) {
         if self.entries.len() > 2 * KEEP {
             let floor = self.top().height.saturating_sub(KEEP as u32);
             self.entries.retain(|_, e| e.height >= floor);
+        }
+        if self.entries.len() > MOST {
+            let (quorum, own) = (self.coin.quorum, self.back(&self.tip, MOST).iter().map(|e| block_hash(&e.header)).collect::<HashSet<_>>());
+            self.entries.retain(|hash, e| e.votes.len() >= quorum || own.contains(hash));
         }
     }
 
@@ -365,4 +371,35 @@ pub fn replay(coin: Coin, start: &Value) -> Result<String, String> {
     let target = chain.next_bits().and_then(Wide::from_bits).ok_or("No next target")?;
     Ok(format!("{symbol}: {} headers valid up to {}, {} algorithms, next target {}", headers.len() - warm, chain.top().height,
         versions.len(), target.show()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_branches_is_forgotten() {
+        let start = json!({"height": 0, "headers": ["00".repeat(80)]});
+        let mut chain = Chain::load(Coin::new("BCH", true).unwrap(), &start, None).unwrap();
+        let mine = |chain: &mut Chain, on: Hash, nonce: u32| {
+            let mut header = [0; 80];
+            header[4..36].copy_from_slice(&on);
+            header[68..72].copy_from_slice(&1000u32.to_le_bytes());
+            header[72..76].copy_from_slice(&0x207f_ffffu32.to_le_bytes());
+            header[76..].copy_from_slice(&nonce.to_le_bytes());
+            chain.add(&header, 1000).ok()
+        };
+        let root = chain.tip;
+        let good = (0..).find_map(|n| mine(&mut chain, root, n)).unwrap();
+        chain.vote(&good, 1);
+        assert!(chain.select() && chain.tip == good);
+        for nonce in 1000..200_000 {
+            mine(&mut chain, root, nonce);
+            if nonce % 2000 == 0 {
+                chain.prune();
+                assert!(chain.entries.len() <= MOST);
+            }
+        }
+        assert!(chain.tip == good && chain.confirmed(&good) && chain.get(&root).is_some());
+    }
 }

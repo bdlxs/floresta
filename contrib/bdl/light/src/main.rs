@@ -8,6 +8,7 @@ mod coin;
 mod num;
 mod p2p;
 mod pow;
+mod qubit;
 mod rpc;
 
 use std::net::{SocketAddr, ToSocketAddrs};
