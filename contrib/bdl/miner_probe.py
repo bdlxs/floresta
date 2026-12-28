@@ -17,13 +17,13 @@ def sha256d(data):
 
 
 class Miner:
-    def __init__(self, host, port, user):
+    def __init__(self, host, port, user, password="x"):
         self.file = socket.create_connection((host, port), 30).makefile("rwb")
         self.last, self.job, self.jobs, self.difficulty = 0, None, 0, 1
         self.extra1 = self.call("mining.subscribe", "probe")["result"][1]
         options = {"version-rolling.mask": "1fffe000"}
         assert self.call("mining.configure", ["version-rolling"], options)["result"]["version-rolling"]
-        assert self.call("mining.authorize", user, "x")["result"] is True
+        assert self.call("mining.authorize", user, password)["result"] is True
         self.user = user
         while self.job is None:
             self.read()

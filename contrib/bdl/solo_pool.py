@@ -186,7 +186,7 @@ class Ledger:
 class Pool:
     def __init__(self, main, aux, args):
         self.main, self.aux, self.node = main, aux, main.node
-        self.difficulty, self.public = args.difficulty, args.public
+        self.difficulty, self.public, self.door = args.difficulty, args.public, args.door
         self.miners, self.shares, self.rejected = {}, collections.deque(), 0
         self.shared = None if args.scheme == "SOLO" else Shares(args.scheme, args.folder / "shares.json")
 
@@ -342,6 +342,11 @@ class Pool:
                 result = error = None
                 try:
                     if method == "mining.subscribe":
+                        if self.door and user is None:
+                            # Anyone else could count a share twice, on two connections with the same number
+                            extra = bytes.fromhex(params[1])
+                            if len(extra) != 4:
+                                raise ValueError("Invalid extranonce")
                         subscribed = True
                         result = [[["mining.notify", extra.hex()]], extra.hex(), 4]
                     elif method == "mining.configure" and user is None:
@@ -479,6 +484,7 @@ async def main():
     parser.add_argument("--port", type=int, default=3334)
     parser.add_argument("--http", type=int, default=39751)
     parser.add_argument("--public", help="host:port shown to miners")
+    parser.add_argument("--door", action="store_true", help="miners only come through door.py")
     parser.add_argument("--difficulty", type=int, default=2048)
     args = parser.parse_args()
     if (args.cookie is None) != (args.coin == "BXL"):

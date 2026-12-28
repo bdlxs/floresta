@@ -78,11 +78,52 @@ class Sharing(unittest.TestCase):
         self.assertEqual(again.weights(1000), {"a": 35, "b": 10, "c": 1})
         self.assertEqual(again.rounds, [])
 
-    def test_old_splits_are_refused(self):
-        """A miner can't stay on a job that pays it better while it earns new shares."""
+    def test_door(self):
+        """The password picks the pool, which gives work and counts shares as if there was no door."""
+        import json
+
+        import door
         import solo_pool
         from miner_probe import Miner
 
+        table = {"default": "BTC", "routes": {"BTC": {"SOLO": 1}, "PPC": {"SOLO": 2, "PROP": 3}}}
+        for password, port in (("x", 1), ("", 1), (None, 1), ("c=BTC", 1), ("c=ppc", 2), ("c=PPC,m=prop", 3),
+                               ("m=PROP;c=PPC", 3), ("d=5,c=PPC", 2), ("abc=PPC", 1)):
+            self.assertEqual(door.choose(password, table), port, password)
+        for password in ("c=DOGE", "m=PPLNS", "c=PPC,m=PPLNS", "c=default"):
+            with self.assertRaises(ValueError, msg=password):
+                door.choose(password, table)
+
+        def scenario(port):
+            for password, name, pool in (("x", "a.x", 0), ("c=BXL,m=PROP", "b.x", 1)):
+                miner = Miner("127.0.0.1", port, name, password)
+                self.assertIsNone(miner.call("mining.submit", *miner.share("00000001"))["error"])
+                self.assertEqual([len(p.miners) for p in pools], [pool == 0, pool == 1])
+                self.assertEqual(len(pools[pool].shares), 1)
+                miner.file.close()
+                time.sleep(.6)
+                self.assertEqual([len(p.miners) for p in pools], [0, 0])
+            with self.assertRaises((AssertionError, OSError, ValueError)):
+                Miner("127.0.0.1", port, "a.x", "c=PPC")
+
+        async def run():
+            folder = self.file.parent
+            pools.extend(solo_pool.Pool(self.ledger(), None, argparse.Namespace(
+                difficulty=1e-5, public=None, door=True, scheme=scheme, folder=folder)) for scheme in ("SOLO", "PROP"))
+            servers = [await asyncio.start_server(pool.session, "127.0.0.1", 0) for pool in pools]
+            solo, prop = (server.sockets[0].getsockname()[1] for server in servers)
+            routes = folder / "routes.json"
+            routes.write_text(json.dumps({"default": "BTC", "routes": {"BTC": {"SOLO": solo}, "BXL": {"PROP": prop}}}))
+            entry = await asyncio.start_server(door.Door(routes).session, "127.0.0.1", 0, limit=door.LINE)
+            await asyncio.to_thread(scenario, entry.sockets[0].getsockname()[1])
+            for server in (entry, *servers):
+                server.close()
+
+        pools = []
+        asyncio.run(asyncio.wait_for(run(), 40))
+
+    @staticmethod
+    def ledger():
         class Node:
             symbol, network = "BXL", "regtest"
             cached = dict(version=0x20000000, previousblockhash="11" * 32, transactions=[], height=500,
@@ -100,6 +141,13 @@ class Sharing(unittest.TestCase):
 
         class Fee:
             node, fee, blocks = Node(), bytes(22), []
+
+        return Fee()
+
+    def test_old_splits_are_refused(self):
+        """A miner can't stay on a job that pays it better while it earns new shares."""
+        import solo_pool
+        from miner_probe import Miner
 
         def scenario(port):
             def fresh(miner):
@@ -129,8 +177,8 @@ class Sharing(unittest.TestCase):
             self.assertEqual(answer(b, b.share("00000004")), 0)
 
         async def run():
-            args = argparse.Namespace(difficulty=1e-5, public=None, scheme="PROP", folder=self.file.parent)
-            pool = solo_pool.Pool(Fee(), None, args)
+            args = argparse.Namespace(difficulty=1e-5, public=None, door=False, scheme="PROP", folder=self.file.parent)
+            pool = solo_pool.Pool(self.ledger(), None, args)
             server = await asyncio.start_server(pool.session, "127.0.0.1", 0)
             async with server:
                 await asyncio.to_thread(scenario, server.sockets[0].getsockname()[1])
