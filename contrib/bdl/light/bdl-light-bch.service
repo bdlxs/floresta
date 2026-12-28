@@ -1,0 +1,14 @@
+[Unit]
+Description=BDL light BCH node, headers only
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+ExecStart=%h/.local/lib/bdl-light/bdl-light --coin BCH --folder %h/.local/state/bdl-light-bch --rpc 3384
+Restart=always
+RestartSec=5
+MemoryMax=200M
+TasksMax=200
+NoNewPrivileges=yes
+UMask=0077
+[Install]
+WantedBy=default.target

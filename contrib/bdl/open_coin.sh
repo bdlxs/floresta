@@ -9,8 +9,9 @@ PUBLIC=mine.bdl-pool.com:22045
 case $COIN in
   BTC) RPC=38332 BASE=3400 HTTP="39751 3353 3354" COOKIE=%t/bdl-floresta-coins/cookie AFTER=bdl-floresta-coins ;;
   PPC) RPC=39902 BASE=3410 HTTP="3371 3355 3356" ;;
-  DGB) RPC=39906 BASE=3420 HTTP="3372 3357 3358" ;;
-  BCH) RPC=39904 BASE=3430 HTTP="3373 3359 3360" ;;
+  # On our light node, see light/
+  DGB) RPC=3386 BASE=3420 HTTP="3372 3357 3358" COOKIE=%h/.local/state/bdl-light-dgb/.cookie AFTER=bdl-light-dgb ;;
+  BCH) RPC=3384 BASE=3430 HTTP="3373 3359 3360" COOKIE=%h/.local/state/bdl-light-bch/.cookie AFTER=bdl-light-bch ;;
   XEC) RPC=39905 BASE=3440 HTTP="3374 3361 3362" ;;
   BXL) RPC=39736 BASE=3340 HTTP="0 3351 3352" COOKIE= AFTER=bdlxs ;;
   *) echo "Unknown coin $COIN"; exit 1 ;;

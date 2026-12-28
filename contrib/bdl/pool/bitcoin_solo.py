@@ -11,7 +11,7 @@ import struct
 import time
 from pathlib import Path
 
-from chains import CLIENTS, payout_script, validate_template
+from chains import CLIENTS, LIGHT, payout_script, validate_template
 from merged import auxpow, commitment
 
 
@@ -53,7 +53,7 @@ class Core:
     async def check(self):
         node = await self.call("getnetworkinfo")
         state = await self.call("getblockchaininfo")
-        if not node["subversion"].startswith(CLIENTS[self.symbol]):
+        if not node["subversion"].startswith((CLIENTS[self.symbol], LIGHT)):
             raise ValueError("Unexpected RPC daemon")
         if state["chain"] != self.network or state.get("initialblockdownload", True):
             raise ValueError("Unexpected network or node still syncing")

@@ -11,6 +11,10 @@ CLIENTS = {
 }
 
 
+# Our header-only node, see light/
+LIGHT = "/BDL-light:"
+
+
 def target_for(bits):
     encoded = int(bits, 16)
     exponent = encoded >> 24

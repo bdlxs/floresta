@@ -9,14 +9,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DATA = Path.home() / ".local/share/bdl-multipool"
+LIGHT = Path.home() / ".local/state"
 FLORESTA = Path(os.environ.get("XDG_RUNTIME_DIR", "/run")) / "bdl-floresta-coins/cookie"
 # Coin: node, cookie, HTTP port of its solo_pool.py. In the order they are synced.
 COINS = {
     "BTC": (38332, FLORESTA, 39751),
     "NMC": (39907, DATA / "nmc/.cookie", 39751),
     "PPC": (39902, DATA / "ppc/.cookie", 3371),
-    "DGB": (39906, DATA / "dgb/.cookie", 3372),
-    "BCH": (39904, DATA / "bch/.cookie", 3373),
+    "DGB": (3386, LIGHT / "bdl-light-dgb/.cookie", 3372),
+    "BCH": (3384, LIGHT / "bdl-light-bch/.cookie", 3373),
     "XEC": (39905, DATA / "xec/.cookie", 3374),
 }
 # HTTP ports of the PPLNS and PROP pools of each coin. Namecoin is merged with Bitcoin, in solo only.
