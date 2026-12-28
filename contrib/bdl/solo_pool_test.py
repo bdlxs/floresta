@@ -24,7 +24,7 @@ def figures(http, coin="BTC"):
 
 def run(florestad, utreexod):
     os.environ.update(FLORESTA_PROOF_COINS="2", FLORESTA_RECENT_BLOCKS=str(WINDOW))
-    listen, stratum, http = port(), port(), port()
+    listen, stratum, http, behind = port(), port(), port(), port()
     with (regtest(ROOT / "coins-v1", "BTC") as (ref, p2p),
           tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as side,
           tempfile.TemporaryDirectory() as kept, regtest(ROOT / "coins-v1", "NMC") as (other, _)):
@@ -43,8 +43,12 @@ def run(florestad, utreexod):
             follow(core, rpc, "initial sync")
             command = [sys.executable, "-EBu", str(Path(__file__).with_name("solo_pool.py")), "--chain", "regtest",
                        "--rpc", str(node.port), "--cookie", str(node.cookie), "--fee-address", fee,
-                       "--folder", kept, "--port", str(stratum), "--http", str(http), "--public", "pool.test:1",
+                       "--folder", kept, "--port", str(behind), "--door", "--http", str(http), "--public", "pool.test:1",
                        "--nmc-rpc", str(other.port), "--nmc-cookie", str(other.cookie), "--nmc-fee-address", name_fee]
+            routes = Path(side, "routes.json")  # Miners come through the door, as on the real pool
+            routes.write_text(json.dumps({"default": "BTC", "routes": {"BTC": {"SOLO": behind}}}))
+            door = subprocess.Popen([sys.executable, "-EBu", str(Path(__file__).with_name("door.py")),
+                                     str(routes), "--port", str(stratum)])
             pool = subprocess.Popen(command)
             try:
                 def ready():
@@ -112,8 +116,9 @@ def run(florestad, utreexod):
                 assert len(list(Path(kept).glob("*.hex"))) == 4
                 print("OK", json.dumps(stats["pool"]))
             finally:
-                pool.terminate()
-                pool.wait(30)
+                for process in (door, pool):
+                    process.terminate()
+                    process.wait(30)
 
 
 if __name__ == "__main__":

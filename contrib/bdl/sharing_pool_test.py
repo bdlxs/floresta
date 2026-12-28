@@ -35,7 +35,10 @@ def wait(check, what):
 
 def run(binary, scheme):
     with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as kept:
-        rpc_port, stratum, web = port(), port(), port()
+        rpc_port, stratum, web, behind = port(), port(), port(), port()
+        routes = Path(kept, "routes.json")  # Miners come through the door, as on the real pool
+        routes.write_text(json.dumps({"default": "BXL", "routes": {"BXL": {"SOLO": 1, scheme: behind}}}))
+        password = f"c=BXL,m={scheme}"
 
         def rpc(method, *params):
             conn = http.client.HTTPConnection("127.0.0.1", rpc_port, timeout=10)
@@ -56,7 +59,7 @@ def run(binary, scheme):
             pool = subprocess.Popen([
                 sys.executable, "-EBu", str(Path(__file__).with_name("solo_pool.py")), "--coin", "BXL",
                 "--scheme", scheme, "--chain", "regtest", "--rpc", str(rpc_port), "--fee-address", house,
-                "--folder", kept, "--port", str(stratum), "--http", str(web)])
+                "--folder", kept, "--port", str(behind), "--http", str(web), "--door"])
             wait(lambda: figures("miningboard/BXL"), "pool")
             return pool
 
@@ -82,12 +85,14 @@ def run(binary, scheme):
         names = dict(zip([house, *addresses], ["house", "a", "b", "c"]))
         node = subprocess.Popen([binary, "--node", "--regtest", "--datadir", data,
                                  "--rpc-listen", f"127.0.0.1:{rpc_port}"], stderr=subprocess.DEVNULL)
+        door = subprocess.Popen([sys.executable, "-EBu", str(Path(__file__).with_name("door.py")),
+                                 str(routes), "--port", str(stratum)])
         pool = None
         try:
             wait(lambda: rpc("getblockcount") == 0, "node")
             rpc("generate", 3, house)
             pool = start()
-            miners = [Miner("127.0.0.1", stratum, address + ".rig") for address in addresses]
+            miners = [Miner("127.0.0.1", stratum, address + ".rig", password) for address in addresses]
             a, b, c = miners
             pot = 49 * COIN
             seen = [mine(miner) for miner in (a, a, a, b, c, b)]
@@ -113,12 +118,12 @@ def run(binary, scheme):
                 raise AssertionError("unknown address")
             except urllib.error.HTTPError as e:
                 assert e.code == 404
-            miners = [Miner("127.0.0.1", stratum, addresses[0] + ".rig")]
+            miners = [Miner("127.0.0.1", stratum, addresses[0] + ".rig", password)]
             paid = mine(miners[0])
             assert all(abs(paid.get(name, 0) / pot - part) < 1e-6 for name, part in zip("abc", before)), (paid, before)
             print("OK", scheme, "payments accepted by the node, same shares after a restart", before)
         finally:
-            for process in (pool, node):
+            for process in (door, pool, node):
                 if process:
                     process.terminate()
                     process.wait(40)

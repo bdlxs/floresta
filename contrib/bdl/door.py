@@ -14,8 +14,7 @@ import re
 import secrets
 from pathlib import Path
 
-from bitcoin_solo import word
-from solo_pool import MASK
+from solo_pool import MASK, word
 
 MAX_WAITING, MAX_MINERS = 100, 1000
 HELLO = 20  # Seconds to log in
