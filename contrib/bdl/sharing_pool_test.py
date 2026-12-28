@@ -107,6 +107,14 @@ def run(binary, scheme):
             assert shares[3:] == expected, shares
             stats = figures("miningboard/BXL")
             assert stats["pool"]["payout_scheme"] == scheme and stats["pool"]["blocks_found"] == 6, stats
+            wait(lambda: all(figures("shares/" + x)["payments"][0]["confirmations"] for x in addresses), "payments")
+            for name, address in zip("abc", addresses):
+                part, got = figures("shares/" + address), [paid[name] for paid in seen if name in paid][::-1]
+                assert [round(p["amount"] * COIN) for p in part["payments"]] == got, (part, got)
+                assert (part["paid"], round(part["growing"] * COIN)) == (0, sum(got)), part
+                assert {p["state"] for p in part["payments"]} == {"growing"} and part["workers"] == 1, part
+                assert part["hashrate"] > 0 and part["count"] == len(got), part
+            assert figures("shares/" + addresses[0].upper())["count"] == 3 + (scheme == "PPLNS") + 1
             before = [figures("shares/" + address)["share"] for address in addresses]
             assert abs(sum(before) - 1) < 1e-9, before
             pool.terminate()
@@ -118,9 +126,15 @@ def run(binary, scheme):
                 raise AssertionError("unknown address")
             except urllib.error.HTTPError as e:
                 assert e.code == 404
+            kept_payments = figures("shares/" + addresses[1])["payments"]
+            assert [p["amount"] for p in kept_payments] == [seen_b / COIN for seen_b in (
+                paid["b"] for paid in seen[::-1] if "b" in paid)], kept_payments
             miners = [Miner("127.0.0.1", stratum, addresses[0] + ".rig", password)]
             paid = mine(miners[0])
             assert all(abs(paid.get(name, 0) / pot - part) < 1e-6 for name, part in zip("abc", before)), (paid, before)
+            rpc("generate", 100, house)
+            done = wait(lambda: (p := figures("shares/" + addresses[1])) and not p["growing"] and p, "maturity")
+            assert done["paid"] > 0 and {p["state"] for p in done["payments"]} == {"paid"}, done
             print("OK", scheme, "payments accepted by the node, same shares after a restart", before)
         finally:
             for process in (door, pool, node):

@@ -18,13 +18,14 @@ import signal
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 OURS = Path(__file__).resolve().with_name("pool")
 sys.path.insert(0, str(OURS if OURS.is_dir() else Path.home() / ".local/lib/bdl-multipool/solo-v3/pool"))
 from bitcoin_solo import DIFF_ONE, Core, Job, digest, output, validate_template, word  # noqa: E402
 
 from chains import target_for  # noqa: E402
-from sharing import SCHEMES, Shares, split  # noqa: E402
+from sharing import DEPTH, SCHEMES, Rewards, Shares, same, split  # noqa: E402
 
 MAX_MINERS = 500
 IDLE = 600  # Without a share for that long, a miner gives its place when the pool is full
@@ -34,6 +35,8 @@ GRACE = 5  # Shared blocks: how long the job before the last one is still accept
 WINDOW = 600  # Seconds of shares used to estimate the hashrate
 MASK = 0x1fffe000
 UNITS = {"XEC": 100, "PPC": 10**6}
+MATURE = {"PPC": 500}  # Blocks before a reward can be spent, 100 on the other coins
+SHOWN = 50  # Payments listed for a miner
 # Seconds between two SHA-256d blocks. Peercoin mixes them with proof of stake, at no fixed pace.
 SPACING = {"BTC": 600, "NMC": 600, "BCH": 600, "XEC": 600, "DGB": 75, "BXL": 60}
 HRP = {"main": "bxl", "regtest": "rbxl"}
@@ -143,6 +146,7 @@ class SharedJob(Job):
         paid = split(amount, payees)
         work = {address: weight for address, _, weight in payees}
         self.paid = {address: work[address] for address, *_ in paid}
+        self.amounts = {address: value for address, _, value in paid}
         self.paid_for = sum(work.values())  # Nothing when nobody had worked yet
         return [output(value, script) for _, script, value in paid]
 
@@ -190,6 +194,7 @@ class Pool:
         self.difficulty, self.public, self.door = args.difficulty, args.public, args.door
         self.miners, self.shares, self.rejected = {}, collections.deque(), 0
         self.shared = None if args.scheme == "SOLO" else Shares(args.scheme, args.folder / "shares.json")
+        self.rewards = Rewards(args.folder / "rewards.json", MATURE.get(self.node.symbol, DEPTH)) if self.shared else None
 
     def block_difficulty(self, template):
         # Not the target, which eCash lowers for a while after each block
@@ -204,6 +209,7 @@ class Pool:
                     self.shared.save()
                 if cached := self.node.usable():
                     await self.shared.settle(self.node, cached["height"] - 1)
+                    await self.rewards.follow(self.node, cached["height"] - 1)
             except Exception as e:
                 print("Shares:", repr(e)[:200], flush=True)
 
@@ -212,6 +218,10 @@ class Pool:
         accepted = await self.main.publish(height, block, block_hash)
         if accepted and self.shared:
             self.shared.close(height, block_hash, job.paid)
+            try:
+                self.rewards.add(height, block_hash, job.amounts)
+            except OSError as e:  # The block has paid them anyway
+                print("Rewards:", repr(e)[:200], flush=True)
             print(f"{self.shared.scheme} paid {len(job.paid)} miners", flush=True)
             if self.shared.scheme == "PROP":
                 # No job may pay the same work twice. Miners get a new one, but not on the old block
@@ -295,7 +305,7 @@ class Pool:
                 raise ValueError("Duplicate share")
             seen.add(work)
             key.active = time.monotonic()
-            self.shares.append((key.active, second is not None))
+            self.shares.append((key.active, second is not None, address))
             if self.shared:
                 if not job.paid_for and not block:
                     self.shared.round += 1  # First share: the jobs that pay a single miner are over
@@ -393,7 +403,7 @@ class Pool:
         if not template:
             return None
         first = ledger is self.main
-        shares = sum(first or merged for _, merged in self.shares)
+        shares = sum(first or merged for _, merged, _ in self.shares)
         names = [name.split(".", 1)[0].split("+") for name in self.miners.values() if name]
         payouts = [name[0 if first else 1] for name in names if first or name[1:]]
         difficulty = self.block_difficulty(template)
@@ -420,17 +430,30 @@ class Pool:
         return out
 
     def part(self, address):
-        """What a miner would get if the pool found the next block now."""
-        template = self.node.usable()
-        if not template or address not in self.shared.scripts:
+        """What a miner would get if the pool found the next block now, and what it has already got."""
+        template, address = self.node.usable(), same(address)
+        if not template:
             return None
+        payments = self.rewards.of(address, template["height"] - 1)
+        workers = sum(same(name.split(".", 1)[0]) == address for name in self.miners.values() if name)
+        if not payments and not workers and address not in map(same, self.shared.scripts):
+            return {}
+        now, unit = time.monotonic(), UNITS.get(self.node.symbol, 10**8)
+        recent = sum(now - at <= WINDOW and same(name) == address for at, _, name in self.shares)
+        total = {state: sum(p["amount"] for p in payments if p["state"] == state) / unit for state in ("paid", "growing")}
         reward = template["coinbasevalue"] - sum(amount for amount, _ in template.get("required_outputs", []))
         payees = self.shared.payees(self.block_difficulty(template))
         paid = {a: value for a, _, value in split(reward - reward // 50, payees)} if payees else {}
         work = {a: weight for a, _, weight in payees}
+        def mine(table):
+            return sum(value for name, value in table.items() if same(name) == address)
+
         return {"address": address, "scheme": self.shared.scheme, "coin": self.node.symbol,
-                "share": work.get(address, 0) / (sum(work.values()) or 1),
-                "next_payment": paid.get(address, 0) / UNITS.get(self.node.symbol, 10**8)}
+                "share": mine(work) / (sum(work.values()) or 1), "next_payment": mine(paid) / unit,
+                "workers": workers,
+                "hashrate": recent * self.difficulty * 2**32 / max(60, min(WINDOW, now - BEGIN)),
+                "paid": total["paid"], "growing": total["growing"], "mature": self.rewards.mature,
+                "payments": [p | {"amount": p["amount"] / unit} for p in payments[:SHOWN]], "count": len(payments)}
 
     async def http(self, reader, writer):
         try:
@@ -440,7 +463,8 @@ class Pool:
             known = chains.get(path.split(b"?")[0])
             stats = self.stats(known) if known and method in (b"GET", b"HEAD") else None
             if self.shared and path.startswith(PARTS):
-                known = stats = self.part(path[len(PARTS):].decode("ascii"))
+                stats = self.part(unquote(path[len(PARTS):].decode("ascii")))
+                known = stats is None
             status = "200 OK" if stats else "503 Service Unavailable" if known else "404 Not Found"
             body = json.dumps(stats or {"error": "unavailable" if known else "not found"}).encode()
             writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"

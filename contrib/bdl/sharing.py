@@ -14,6 +14,7 @@ SLICES = 200  # Parts of a window: shares are only counted by part
 MINIMUM = 1_000  # Smallest payment, in the smallest unit of the coin
 ROOM = 700  # Bytes of the block for the payments: about 20 miners
 DEPTH = 100  # Blocks after which a block can't be replaced any more
+KEPT = 2_000  # Blocks whose payments are remembered
 
 
 def split(amount, payees):
@@ -29,6 +30,58 @@ def split(amount, payees):
     paid = [[address, script, int(amount * (weight / total))] for address, script, weight in kept]
     paid[0][2] += amount - sum(value for *_, value in paid)
     return [tuple(p) for p in paid]
+
+
+def same(address):
+    """One form for the addresses that can be written in several ways: with or without prefix, in capitals."""
+    address = address.rsplit(":", 1)[-1]
+    return address.lower() if address == address.upper() else address
+
+
+class Rewards:
+    """Remembers what each block of the pool has paid to each miner, for them to see."""
+
+    def __init__(self, file, mature=DEPTH):
+        self.file, self.mature, self.tip = file, mature, None
+        self.blocks = json.loads(file.read_text()) if file.exists() else []
+
+    def save(self):
+        draft = self.file.with_suffix(".tmp")
+        with draft.open("w") as out:
+            json.dump(self.blocks, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(draft, self.file)
+
+    def add(self, height, block_hash, paid):
+        self.blocks.append(dict(height=height, hash=block_hash, time=int(time.time()), paid=paid, lost=False, done=False))
+        del self.blocks[:-KEPT]
+        self.save()
+
+    async def follow(self, node, tip):
+        """Another block may still replace ours, until its reward can be spent."""
+        if tip == self.tip:
+            return
+        changed = False
+        for block in [b for b in self.blocks if not b["done"] and b["height"] <= tip]:
+            lost = await node.call("getblockhash", block["height"]) != block["hash"]
+            done = tip - block["height"] + 1 >= self.mature
+            changed |= (lost, done) != (block["lost"], block["done"])
+            block["lost"], block["done"] = lost, done
+        if changed:
+            self.save()
+        self.tip = tip
+
+    def of(self, address, tip):
+        """The payments of a miner, newest first."""
+        out = []
+        for block in reversed(self.blocks):
+            if amount := sum(v for a, v in block["paid"].items() if same(a) == address):
+                confirmations = self.mature if block["done"] else max(0, min(self.mature, tip - block["height"] + 1))
+                out.append(dict(height=block["height"], hash=block["hash"], time=block["time"], amount=amount,
+                                confirmations=confirmations,
+                                state="lost" if block["lost"] else "paid" if block["done"] else "growing"))
+        return out
 
 
 class Shares:

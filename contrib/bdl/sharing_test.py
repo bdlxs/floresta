@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from sharing import DEPTH, MINIMUM, ROOM, Shares, split
+from sharing import DEPTH, MINIMUM, ROOM, Rewards, Shares, split
 
 A, B, C = ((name, bytes([0, 20]) + bytes([i]) * 20) for i, name in enumerate("abc"))
 
@@ -77,6 +77,51 @@ class Sharing(unittest.TestCase):
         asyncio.run(again.settle(Chain(), 7 + DEPTH))
         self.assertEqual(again.weights(1000), {"a": 35, "b": 10, "c": 1})
         self.assertEqual(again.rounds, [])
+
+    def test_rewards(self):
+        """What each block has paid, until it is final or replaced."""
+        class Chain:
+            symbol, hashes = "BXL", {5: "x", 7: "y"}
+
+            async def call(self, method, height):
+                return self.hashes[height]
+
+        rewards = Rewards(self.file)
+        rewards.add(5, "x", {"ecash:qa": 60, "qa": 1, "b": 39})
+        rewards.add(7, "y", {"QA": 10})
+        self.assertEqual([(p["amount"], p["confirmations"], p["state"]) for p in rewards.of("qa", 7)],
+                         [(10, 1, "growing"), (61, 3, "growing")])
+        Chain.hashes[7] = "z"
+        asyncio.run(rewards.follow(Chain(), 8))
+        self.assertEqual([p["state"] for p in rewards.of("qa", 8)], ["lost", "growing"])
+        Chain.hashes[7] = "y"  # The chain comes back to our block
+        asyncio.run(rewards.follow(Chain(), 9))
+        self.assertEqual([p["state"] for p in rewards.of("qa", 9)], ["growing", "growing"])
+        asyncio.run(rewards.follow(Chain(), 5 + DEPTH - 1))
+        again = Rewards(self.file)
+        self.assertEqual([p["state"] for p in again.of("qa", 5 + DEPTH)], ["growing", "paid"])
+        self.assertEqual(again.of("c", 9), [])
+
+    def test_rewards_page(self):
+        import coins_board as board
+        me, seen = "bxl1q" + "a" * 38, []
+
+        def ask(port, method, path, timeout):
+            seen.append(port)
+            if port == 3352:
+                raise OSError
+            return 200, {"coin": "BXL"}
+
+        with mock.patch.object(board, "ask", ask):
+            self.assertEqual(board.rewards("../x", "v")[0], 404)
+            self.assertEqual(board.rewards(me.upper(), "v"), (200, {
+                "address": me, "pools": [{"coin": "BXL"}], "unavailable": ["BXL PROP"]}))
+            board.rewards(me, "v")
+            self.assertEqual(seen, [3351, 3352])  # The second answer was kept
+            codes = [board.rewards(me[:-2] + "qpzry9x8"[i // 8] + "qpzry9x8"[i % 8], "v")[0] for i in range(40)]
+            self.assertEqual((codes[0], codes[-1]), (200, 429))
+            self.assertEqual(board.rewards("ecash:q" + "a" * 41, "w")[0], 200)
+            self.assertEqual(seen[-2:], list(board.SHARED["XEC"]))
 
     def test_door_for_processors(self):
         """XMRig's own protocol goes to RandomX as it is, for a limited number of miners."""

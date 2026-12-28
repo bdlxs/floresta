@@ -1,12 +1,16 @@
-"""Public figures of every coin of the pool, open or still syncing, on /api/v1/coins (loopback)."""
+"""Public figures of every coin of the pool, open or still syncing, on /api/v1/coins (loopback).
+
+/api/v1/rewards/ADDRESS gathers what a miner has earned in the PPLNS and PROP pools."""
 import base64
 import http.client
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 DATA = Path.home() / ".local/share/bdl-multipool"
 LIGHT = Path.home() / ".local/state"
@@ -28,8 +32,8 @@ board = {coin: {"coin": coin, "state": "waiting"} for coin in COINS}
 modes = {coin: [] for coin in [*COINS, "BXL"]}
 
 
-def ask(port, method, path, body=None, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+def ask(port, method, path, body=None, headers=None, timeout=8):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request(method, path, body, headers or {})
         response = conn.getresponse()
@@ -123,13 +127,75 @@ def follow_modes():
         time.sleep(PERIOD)
 
 
+# What the address looks like tells which coins to ask
+SHAPES = [(re.compile(shape), coins) for shape, coins in (
+    (r"bxl1[a-z0-9]{39,59}", ["BXL"]), (r"bc1[a-z0-9]{39,59}", ["BTC"]), (r"dgb1[a-z0-9]{39,59}", ["DGB"]),
+    (r"pc1[a-z0-9]{39,59}", ["PPC"]), (r"(bitcoincash:)?[qp][a-z0-9]{41}", ["BCH"]), (r"(ecash:)?[qp][a-z0-9]{41}", ["XEC"]),
+    (r"[13][1-9A-HJ-NP-Za-km-z]{25,34}", ["BTC", "BCH", "XEC"]), (r"[DS][1-9A-HJ-NP-Za-km-z]{25,34}", ["DGB"]),
+    (r"[Pp][1-9A-HJ-NP-Za-km-z]{25,34}", ["PPC"]))]
+EACH, ALL, FRESH = 30, 600, 10  # Questions a minute for a visitor and for everyone, seconds an answer is kept
+busy, lock, answers, asked = threading.Semaphore(4), threading.Lock(), {}, {"minute": 0}
+
+
+def allowed(visitor):
+    """The pools come first: visitors can't take their time."""
+    with lock:
+        minute = int(time.monotonic() // 60)
+        if asked["minute"] != minute:
+            asked.clear()
+            asked["minute"] = minute
+        for who, most in ((visitor, EACH), (None, ALL)):
+            asked[who] = asked.get(who, 0) + 1
+            if asked[who] > most:
+                return False
+        return True
+
+
+def rewards(address, visitor):
+    """HTTP status and body."""
+    if address == address.upper():
+        address = address.lower()
+    coins = [coin for shape, known in SHAPES if shape.fullmatch(address) for coin in known]
+    if not coins:
+        return 404, {"error": "unknown address"}
+    now = time.monotonic()
+    with lock:
+        for old in [a for a, (at, _) in answers.items() if now - at > FRESH]:
+            del answers[old]
+        if address in answers:
+            return 200, answers[address][1]
+    if not allowed(visitor) or not busy.acquire(timeout=2):
+        return 429, {"error": "busy"}
+    try:
+        out = {"address": address, "pools": [], "unavailable": []}
+        for coin in coins:
+            for port, scheme in zip(SHARED[coin], ("PPLNS", "PROP")):
+                try:
+                    status, part = ask(port, "GET", "/api/v1/shares/" + quote(address, safe=""), timeout=3)
+                except (OSError, ValueError, http.client.HTTPException):
+                    status = 503
+                if status == 200:
+                    out["pools"].append(part)
+                elif status != 404:
+                    out["unavailable"].append(f"{coin} {scheme}")
+    finally:
+        busy.release()
+    with lock:
+        answers[address] = time.monotonic(), out
+    return 200, out
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 5
 
     def do_GET(self):
-        known = self.path.split("?")[0] == "/api/v1/coins"
-        body = json.dumps({"coins": list(board.values()), "modes": modes} if known else {"error": "not found"}).encode()
-        self.send_response(200 if known else 404)
+        path, status, out = self.path.split("?")[0], 404, {"error": "not found"}
+        if path == "/api/v1/coins":
+            status, out = 200, {"coins": list(board.values()), "modes": modes}
+        elif path.startswith("/api/v1/rewards/"):
+            status, out = rewards(unquote(path.rsplit("/", 1)[1]), self.headers.get("CF-Connecting-IP", ""))
+        known, body = status == 200, json.dumps(out).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "public, max-age=10" if known else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
