@@ -194,6 +194,9 @@ impl Net {
         let Some(hash) = stakes.wanted else { return };
         let from = random() as usize % peers.len().max(1);
         let peer = peers.iter().cycle().skip(from).take(peers.len()).find(|p| stakes.ask(p.group));
+        if peer.is_none() && !peers.is_empty() {
+            stakes.nobody_left();
+        }
         drop(stakes);
         if let Some(peer) = peer {
             let _ = self.send(peer, "getdata", &[&[1, 2, 0, 0, 0][..], &hash].concat());

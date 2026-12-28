@@ -42,6 +42,8 @@ pub struct Stakes {
     pub wanted: Option<Hash>,
     /// Which groups of nodes we asked for each block
     tries: HashMap<Hash, HashSet<u32>>,
+    /// How many times nobody was left to ask
+    idle: HashMap<Hash, usize>,
     /// Proofs that the network skips for now
     away: HashSet<Hash>,
     start: Instant,
@@ -64,6 +66,7 @@ impl Stakes {
             paid: HashMap::new(),
             wanted: None,
             tries: HashMap::new(),
+            idle: HashMap::new(),
             away: HashSet::new(),
             start: Instant::now(),
         }
@@ -142,7 +145,7 @@ impl Stakes {
     }
 
     /// The proofs that can win at this time, and whether nearly all nodes know them.
-    fn candidates(&self, time: u32, quorum: usize) -> Option<Vec<(&Hash, &Proof, bool)>> {
+    fn candidates(&self, time: u32, quorum: usize, skipped: &HashSet<Hash>) -> Option<Vec<(&Hash, &Proof, bool)>> {
         let lists: Vec<_> = self.lists.values().filter(|(_, at)| at.elapsed() < FRESH).map(|(list, _)| list).collect();
         // Some proofs are only known by half of the nodes: with few answers they would come and go
         if lists.len() < 2 * quorum {
@@ -152,6 +155,7 @@ impl Stakes {
         let (sure, mut some): (Vec<_>, Vec<_>) = self
             .proofs
             .iter()
+            .filter(|(id, _)| !skipped.contains(*id))
             .filter(|(_, p)| p.expires == 0 || p.expires > time.into())
             .filter(|(_, p)| p.since.is_none_or(|at| at + DELAY < time))
             .filter(|(id, _)| votes(id) >= quorum && 4 * votes(id) >= lists.len())
@@ -160,8 +164,9 @@ impl Stakes {
             .partition(|(id, ..)| 2 * votes(id) > lists.len());
         // The stakes themselves cannot be checked here: a few nodes could invent a huge one
         let mut room = sure.iter().map(|(_, p, _)| p.score).sum::<u64>() / MINORITY;
-        let least = room.div_ceil(RARE);
-        some.retain(|(_, p, _)| p.score >= least);
+        // None of them can take all the place alone
+        let sizes = room.div_ceil(RARE)..=room / 2;
+        some.retain(|(_, p, _)| sizes.contains(&p.score));
         // At equal votes, the ones that we have known for longer come first
         some.sort_by_key(|(id, p, _)| (std::cmp::Reverse(votes(id)), p.since, p.score, **id));
         some.retain(|(_, p, _)| {
@@ -174,8 +179,7 @@ impl Stakes {
 
     /// The script to pay in the block after this one.
     pub fn winner(&self, before: &Hash, time: u32, quorum: usize) -> Option<&[u8]> {
-        let mut list = self.candidates(time, quorum)?;
-        list.retain(|(id, ..)| !self.away.contains(*id));
+        let list = self.candidates(time, quorum, &self.away)?;
         first(&list, before).map(|(_, p, _)| p.script.as_slice())
     }
 
@@ -184,13 +188,16 @@ impl Stakes {
     /// first: hash, parent and time. Sets the block that we have to read, if any.
     pub fn review(&mut self, blocks: &[(Hash, Hash, u32)], quorum: usize) {
         let (mut away, mut wanted) = (HashSet::new(), None);
-        let Some(list) = blocks.first().and_then(|b| self.candidates(b.2, quorum)) else { return };
+        let Some(list) = blocks.first().and_then(|b| self.candidates(b.2, quorum, &HashSet::new())) else { return };
         if list.iter().all(|(.., sure)| *sure) {
             (self.away, self.wanted) = (away, None);
             return;
         }
         // A block that nobody gives, or too large for us, is not worth asking forever
-        let lost = |hash: &Hash| !self.paid.contains_key(hash) && self.tries.get(hash).is_some_and(|groups| groups.len() >= TRIES);
+        let lost = |hash: &Hash| {
+            let asked = self.tries.get(hash).map_or(0, HashSet::len) + self.idle.get(hash).unwrap_or(&0);
+            !self.paid.contains_key(hash) && asked >= TRIES
+        };
         let mut turns = HashMap::new();
         for (hash, parent, _) in blocks.iter().filter(|b| !lost(&b.0)) {
             if let Some((id, ..)) = first(&list, parent) {
@@ -217,6 +224,14 @@ impl Stakes {
         (self.away, self.wanted) = (away, wanted);
         self.paid.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
         self.tries.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
+        self.idle.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
+    }
+
+    /// Every node was asked. The answers have a few more turns to come.
+    pub fn nobody_left(&mut self) {
+        if let Some(hash) = self.wanted {
+            *self.idle.entry(hash).or_default() += 1;
+        }
     }
 
     /// Whether we can ask this group of nodes for the block that we want: once each.
@@ -401,7 +416,7 @@ mod tests {
 
     #[test]
     fn a_minority_cannot_invent_a_winner() {
-        let (real, fake, rare) = (proof(1_000_000, 1), proof(4_000_000_000, 2), proof(200_000, 3));
+        let (real, fake, rare) = (proof(1_000_000, 1), proof(4_000_000_000, 2), proof(90_000, 3));
         let wins = |odd: &[Vec<u8>], mark: u8| {
             let mut stakes = Stakes::new();
             for group in 0..8 {
@@ -415,7 +430,10 @@ mod tests {
         // Nor can they push out a real proof that few nodes know
         assert!(wins(&[rare.clone()], 3) > 10 && wins(&[rare.clone(), fake], 3) == wins(&[rare.clone()], 3));
         let small: Vec<_> = (0..100).map(|i| proof(9_000 + i, 4)).collect();
-        assert_eq!(wins(&[&[rare.clone()][..], &small].concat(), 3), wins(&[rare], 3));
+        // Small ones share what is left of the place: they win a little, and the real one stays
+        let (all, alone) = ([&[rare.clone()][..], &small].concat(), wins(&[rare], 3));
+        assert!(wins(&all, 3) + wins(&all, 4) >= alone && 4 * wins(&all, 3) >= 3 * alone);
+        assert!(wins(&all, 3) + wins(&all, 4) < 60);
     }
 
     /// A block with two transactions, whose first one pays `mark`.
@@ -441,9 +459,15 @@ mod tests {
             assert_eq!(stakes.wanted.is_some(), i < TRIES);
             assert!(stakes.ask(i as u32) == (i < TRIES) && !stakes.ask(i as u32));
         }
-        // The one before it is read instead
+        // The one before it is read instead, then none when nobody is left to ask
         stakes.review(&[([9; 32], parent, 1000), ([8; 32], parent, 900)], 3);
         assert_eq!(stakes.wanted, Some([8; 32]));
+        for _ in 0..TRIES {
+            assert!(stakes.wanted.is_some());
+            stakes.nobody_left();
+            stakes.review(&[([9; 32], parent, 1000), ([8; 32], parent, 900)], 3);
+        }
+        assert!(stakes.wanted.is_none());
         for (mark, wins) in [(1, 1), (3, 3)] {
             let raw = block(mark);
             let hash = sha256d(&raw[..80]);
