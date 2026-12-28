@@ -145,7 +145,7 @@ impl Stakes {
     }
 
     /// The proofs that can win at this time, and whether nearly all nodes know them.
-    fn candidates(&self, time: u32, quorum: usize, skipped: &HashSet<Hash>) -> Option<Vec<(&Hash, &Proof, bool)>> {
+    fn candidates(&self, time: u32, quorum: usize) -> Option<Vec<(&Hash, &Proof, bool)>> {
         let lists: Vec<_> = self.lists.values().filter(|(_, at)| at.elapsed() < FRESH).map(|(list, _)| list).collect();
         // Some proofs are only known by half of the nodes: with few answers they would come and go
         if lists.len() < 2 * quorum {
@@ -155,7 +155,6 @@ impl Stakes {
         let (sure, mut some): (Vec<_>, Vec<_>) = self
             .proofs
             .iter()
-            .filter(|(id, _)| !skipped.contains(*id))
             .filter(|(_, p)| p.expires == 0 || p.expires > time.into())
             .filter(|(_, p)| p.since.is_none_or(|at| at + DELAY < time))
             .filter(|(id, _)| votes(id) >= quorum && 4 * votes(id) >= lists.len())
@@ -179,7 +178,9 @@ impl Stakes {
 
     /// The script to pay in the block after this one.
     pub fn winner(&self, before: &Hash, time: u32, quorum: usize) -> Option<&[u8]> {
-        let list = self.candidates(time, quorum, &self.away)?;
+        // Skipped ones keep their place, or others that nobody reviewed would take it
+        let mut list = self.candidates(time, quorum)?;
+        list.retain(|(id, ..)| !self.away.contains(*id));
         first(&list, before).map(|(_, p, _)| p.script.as_slice())
     }
 
@@ -188,7 +189,7 @@ impl Stakes {
     /// first: hash, parent and time. Sets the block that we have to read, if any.
     pub fn review(&mut self, blocks: &[(Hash, Hash, u32)], quorum: usize) {
         let (mut away, mut wanted) = (HashSet::new(), None);
-        let Some(list) = blocks.first().and_then(|b| self.candidates(b.2, quorum, &HashSet::new())) else { return };
+        let Some(list) = blocks.first().and_then(|b| self.candidates(b.2, quorum)) else { return };
         if list.iter().all(|(.., sure)| *sure) {
             (self.away, self.wanted) = (away, None);
             return;
@@ -443,6 +444,23 @@ mod tests {
         let (a, b) = (pay(&[mark, mark]), pay(&[8, 8]));
         let root = sha256d(&[sha256d(&a), sha256d(&b)].concat());
         [&[0; 36][..], &root, &[0; 12], &[2], &a, &b].concat()
+    }
+
+    #[test]
+    fn a_skipped_proof_leaves_its_place_to_nobody() {
+        let mut stakes = Stakes::new();
+        let odd: Vec<_> = (0..4).map(|i| proof(90_000 + i, 10 + i as u8)).collect();
+        for group in 0..8 {
+            give(&mut stakes, group, &[&[proof(1_000_000, 1)][..], if group < 3 { &odd } else { &[] }].concat());
+        }
+        let ids = |stakes: &Stakes| -> HashSet<Hash> {
+            stakes.candidates(1000, 3).unwrap().iter().filter(|(.., sure)| !sure).map(|(id, ..)| **id).collect()
+        };
+        let some = ids(&stakes);
+        assert_eq!(some.len(), 2);
+        stakes.away = some.clone();
+        assert_eq!(ids(&stakes), some);
+        assert!((0..200).all(|i| stakes.winner(&[i; 32], 1000, 3) == Some(&[1, 1][..])));
     }
 
     #[test]
