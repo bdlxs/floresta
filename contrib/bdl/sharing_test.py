@@ -78,6 +78,59 @@ class Sharing(unittest.TestCase):
         self.assertEqual(again.weights(1000), {"a": 35, "b": 10, "c": 1})
         self.assertEqual(again.rounds, [])
 
+    def test_door_for_processors(self):
+        """XMRig's own protocol goes to RandomX as it is, for a limited number of miners."""
+        import json
+
+        import door
+
+        async def run():
+            routes = self.file.parent / "routes.json"
+            seen = []
+
+            async def pool(reader, writer):
+                seen.append(await reader.readline())
+                writer.write(b"work\n")
+                await reader.read()
+                writer.close()
+
+            async def login():
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(hello)
+                return await asyncio.wait_for(reader.readline(), 5), writer
+
+            hello = b'{"id":1,"jsonrpc":"2.0","method":"login","params":{"login":"bxl1q.pc","pass":"x","algo":["rx/0"]}}\n'
+            behind = await asyncio.start_server(pool, "127.0.0.1", 0)
+            table = {"default": "BTC", "routes": {"BTC": {"SOLO": 1}, "BXL": {}}}
+            routes.write_text(json.dumps(table))
+            front = door.Door(routes)
+            server = await asyncio.start_server(front.session, "127.0.0.1", 0, limit=door.LINE)
+            port = server.sockets[0].getsockname()[1]
+            closed, writer = await login()
+            self.assertEqual(json.loads(closed)["error"], {"code": -1, "message": "BXL RANDOMX is not open"})
+            writer.close()
+            table["routes"]["BXL"]["RANDOMX"] = behind.sockets[0].getsockname()[1]
+            routes.write_text(json.dumps(table))
+            miners = [await login() for _ in range(door.MAX_CPUS)]
+            self.assertEqual([line for line, _ in miners], [b"work\n"] * door.MAX_CPUS)
+            self.assertEqual(seen, [hello] * door.MAX_CPUS)
+            refused, writer = await login()
+            self.assertIn("Too many processors", json.loads(refused)["error"]["message"])
+            writer.close()
+            miners[0][1].close()
+            await asyncio.sleep(.3)
+            self.assertEqual((front.cpus, front.miners), (door.MAX_CPUS - 1,) * 2)
+            again, writer = await login()
+            self.assertEqual(again, b"work\n")
+            for _, w in miners + [(None, writer)]:
+                w.close()
+            await asyncio.sleep(.3)
+            self.assertEqual((front.cpus, front.miners, front.waiting), (0, 0, 0))
+            server.close()
+            behind.close()
+
+        asyncio.run(run())
+
     def test_door(self):
         """The password picks the pool, which gives work and counts shares as if there was no door."""
         import json

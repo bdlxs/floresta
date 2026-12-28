@@ -6,6 +6,8 @@ solo, on the coin named in "default". ROUTES.json is read for each miner:
 
 The choice comes last in the handshake, so the door answers the beginning itself, then replays it
 to the pool (started with --door, and reachable through the door only).
+
+XMRig speaks another protocol, that starts with "login": it always goes to BXL RANDOMX.
 """
 import argparse
 import asyncio
@@ -17,6 +19,7 @@ from pathlib import Path
 from solo_pool import MASK, word
 
 MAX_WAITING, MAX_MINERS = 100, 1000
+MAX_CPUS = 10  # The public relay has few places: keep most of them for the other miners
 HELLO = 20  # Seconds to log in
 SILENCE = 3600  # Seconds without a word from the miner before it is dropped
 LINE = 4096
@@ -35,7 +38,7 @@ def choose(password, table):
 
 class Door:
     def __init__(self, file):
-        self.file, self.waiting, self.miners = file, 0, 0
+        self.file, self.waiting, self.miners, self.cpus = file, 0, 0, 0
 
     async def session(self, reader, writer):
         if self.waiting >= MAX_WAITING or self.miners >= MAX_MINERS:
@@ -50,6 +53,7 @@ class Door:
                 self.waiting -= 1
             if pool:
                 self.miners += 1
+                self.cpus += pool[2]
                 try:
                     copies = [asyncio.create_task(copy(reader, pool[1], SILENCE)),
                               asyncio.create_task(copy(pool[0], writer, None))]
@@ -59,6 +63,7 @@ class Door:
                     await asyncio.gather(*copies, return_exceptions=True)
                 finally:
                     self.miners -= 1
+                    self.cpus -= pool[2]
         except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, TimeoutError):
             pass
         finally:
@@ -77,6 +82,17 @@ class Door:
         while line := await reader.readline():
             message = json.loads(line)
             method, params = message["method"], message.get("params") or []
+            if method == "login" and agent is None:
+                try:
+                    if self.cpus >= MAX_CPUS:
+                        raise ValueError("Too many processors here, try again later")
+                    port = choose("c=BXL,m=RANDOMX", json.loads(self.file.read_text()))
+                    pool = await asyncio.open_connection("127.0.0.1", port, limit=65536)
+                except (ValueError, OSError) as e:
+                    await answer(message, error={"code": -1, "message": str(e) if type(e) is ValueError else "Pool unavailable"})
+                    return None
+                pool[1].write(line)
+                return *pool, True
             if method == "mining.subscribe":
                 agent = str(params[0])[:64] if params else ""
                 await answer(message, [[["mining.notify", extra]], extra, 4])
@@ -101,7 +117,7 @@ class Door:
                         if reply["error"] or method == "mining.subscribe" and reply["result"][1] != extra:
                             raise ValueError("The pool did not follow the door")
                     pool[1].write(line)
-                    return pool
+                    return *pool, False
                 except BaseException:
                     pool[1].close()
                     raise
