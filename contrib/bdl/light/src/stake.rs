@@ -18,6 +18,8 @@ const WARM: Duration = Duration::from_secs(600);
 const FRESH: Duration = Duration::from_secs(2400);
 /// Proofs known by less than half of the nodes weigh at most this part of the others
 const MINORITY: u64 = 5;
+/// How many of them can count, so that inventing many costs us nothing
+const RARE: usize = 64;
 /// How many times we ask for the same block
 const TRIES: u32 = 8;
 
@@ -38,8 +40,7 @@ pub struct Stakes {
     paid: HashMap<Hash, Vec<Vec<u8>>>,
     /// The next block to read
     pub wanted: Option<Hash>,
-    asked: Option<Hash>,
-    tries: u32,
+    tries: HashMap<Hash, u32>,
     /// Proofs that the network skips for now
     away: HashSet<Hash>,
     start: Instant,
@@ -61,8 +62,7 @@ impl Stakes {
             lists: HashMap::new(),
             paid: HashMap::new(),
             wanted: None,
-            asked: None,
-            tries: 0,
+            tries: HashMap::new(),
             away: HashSet::new(),
             start: Instant::now(),
         }
@@ -165,6 +165,7 @@ impl Stakes {
             room -= if fits { p.score } else { 0 };
             fits
         });
+        some.truncate(RARE);
         Some(sure.into_iter().chain(some).collect())
     }
 
@@ -181,28 +182,48 @@ impl Stakes {
     pub fn review(&mut self, blocks: &[(Hash, Hash, u32)], quorum: usize) {
         let (mut away, mut wanted) = (HashSet::new(), None);
         let Some(list) = blocks.first().and_then(|b| self.candidates(b.2, quorum)) else { return };
+        if list.iter().all(|(.., sure)| *sure) {
+            (self.away, self.wanted) = (away, None);
+            return;
+        }
+        // A block that nobody gives, or too large for us, is not worth asking forever
+        let lost = |hash: &Hash| !self.paid.contains_key(hash) && self.tries.get(hash).is_some_and(|&n| n >= TRIES);
+        let mut turns = HashMap::new();
+        for (hash, parent, _) in blocks.iter().filter(|b| !lost(&b.0)) {
+            if let Some((id, ..)) = first(&list, parent) {
+                turns.entry(*id).or_insert(*hash);
+            }
+        }
         for (id, proof, _) in list.iter().filter(|(.., sure)| !sure) {
-            let turn = blocks.iter().find(|b| first(&list, &b.1).is_some_and(|w| w.0 == *id));
-            match turn.map(|b| (b.0, self.paid.get(&b.0))) {
+            match turns.get(*id).map(|block| (*block, self.paid.get(block))) {
                 Some((_, Some(scripts))) if !scripts.contains(&proof.script) => {
                     away.insert(**id);
                 }
                 Some((block, None)) => {
-                    wanted = Some(block);
+                    wanted = wanted.or(Some(block));
                     // Until we know, nothing changes
                     away.extend(self.away.get(*id));
                 }
                 _ => {}
             }
         }
-        // A block that nobody gives, or too large for us, is not worth losing every node
-        self.tries = if wanted.is_some() && wanted == self.asked { self.tries + 1 } else { 0 };
-        self.asked = wanted;
         if self.away != away {
             eprintln!("staking proofs that the network skips: {}", away.len());
         }
-        (self.away, self.wanted) = (away, wanted.filter(|_| self.tries < TRIES));
+        (self.away, self.wanted) = (away, wanted);
+        if let Some(hash) = wanted {
+            *self.tries.entry(hash).or_default() += 1;
+        }
         self.paid.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
+        self.tries.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
+    }
+
+    /// The block that we wanted is too large to be read.
+    pub fn too_large(&mut self, header: &[u8]) {
+        if let Some(hash) = self.wanted.filter(|hash| *hash == sha256d(header)) {
+            *self.tries.entry(hash).or_default() += TRIES / 2;
+            self.wanted = None;
+        }
     }
 
     /// Reads the block that we wanted.
@@ -421,6 +442,9 @@ mod tests {
             stakes.review(&[([9; 32], parent, 1000)], 3);
             assert_eq!(stakes.wanted.is_some(), i < TRIES);
         }
+        // The one before it is read instead
+        stakes.review(&[([9; 32], parent, 1000), ([8; 32], parent, 900)], 3);
+        assert_eq!(stakes.wanted, Some([8; 32]));
         for (mark, wins) in [(1, 1), (3, 3)] {
             let raw = block(mark);
             let hash = sha256d(&raw[..80]);

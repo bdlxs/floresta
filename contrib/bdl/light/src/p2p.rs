@@ -15,6 +15,8 @@ const WANTED: usize = 10;
 /// More on eCash, where the winner of each block depends on what the nodes know
 const WANTED_STAKES: usize = 14;
 const MAX_MESSAGE: usize = 4_000_000;
+/// The largest block that a coin allows
+const MAX_BLOCK: usize = 32_000_000;
 const MAX_HEADERS: usize = 2000;
 /// Messages waiting for a node: a slower one is left
 const QUEUE: usize = 64;
@@ -139,8 +141,20 @@ impl Net {
         let mut head = [0; 24];
         stream.read_exact(&mut head)?;
         let size = le32(&head[16..]) as usize;
-        if head[..4] != self.magic || size > MAX_MESSAGE {
+        let block = head[4..16] == *b"block\0\0\0\0\0\0\0" && lock(&self.stakes).wanted.is_some();
+        if head[..4] != self.magic || size > if block { MAX_BLOCK } else { MAX_MESSAGE } {
             return Err(bad("not a message"));
+        }
+        if size > MAX_MESSAGE {
+            // We asked for it: not a fault of the node
+            let mut header = [0; 80];
+            stream.read_exact(&mut header)?;
+            let rest = size as u64 - 80;
+            if io::copy(&mut stream.take(rest), &mut io::sink())? != rest {
+                return Err(bad("cut"));
+            }
+            lock(&self.stakes).too_large(&header);
+            return Ok((String::new(), vec![]));
         }
         // Memory grows with what really arrives
         let mut payload = Vec::new();
@@ -536,6 +550,34 @@ mod tests {
         for (extra, why) in [(("ping", vec![0; 100_000]), "ping"), (("headers", many), "headers")] {
             let (_net, talk, _far) = rude(&[extra]);
             assert_eq!(talk.join().unwrap().unwrap_err().to_string(), why);
+        }
+    }
+
+    #[test]
+    fn a_large_block_is_skipped_only_when_asked() {
+        for (asked, why) in [(true, "ping"), (false, "not a message")] {
+            let coin = crate::coin::Coin::new("BCH", true).unwrap();
+            let start = serde_json::json!({"height": 0, "headers": ["00".repeat(80)]});
+            let net = Net::new(Chain::load(coin, &start, None).unwrap(), vec![]);
+            lock(&net.stakes).wanted = asked.then(|| sha256d(&[0; 80]));
+            let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut far = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            let (mut near, _) = door.accept().unwrap();
+            let magic = net.magic;
+            thread::spawn(move || {
+                for (name, size) in [("block", 5_000_000), ("ping", 8)] {
+                    let payload = vec![0; size];
+                    let mut raw = magic.to_vec();
+                    raw.extend(name.bytes().chain([0; 12]).take(12));
+                    raw.extend((size as u32).to_le_bytes());
+                    raw.extend(&sha256d(&payload)[..4]);
+                    raw.extend(payload);
+                    let _ = far.write_all(&raw);
+                }
+            });
+            let got = net.receive(&mut near).and_then(|_| net.receive(&mut near));
+            assert_eq!(got.map_or_else(|e| e.to_string(), |m| m.0), why);
+            assert!(lock(&net.stakes).wanted.is_none());
         }
     }
 
