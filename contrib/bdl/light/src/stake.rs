@@ -16,6 +16,8 @@ const DELAY: u32 = 3600;
 const WARM: Duration = Duration::from_secs(600);
 /// A node that says nothing for this long doesn't count any more
 const FRESH: Duration = Duration::from_secs(2400);
+/// Proofs known by less than half of the nodes weigh at most this part of the others
+const MINORITY: u64 = 5;
 
 pub struct Proof {
     /// The weight of the proof: 1 for 10,000 XEC
@@ -102,6 +104,11 @@ impl Stakes {
         Some(())
     }
 
+    /// A node left.
+    pub fn leave(&mut self, group: u32) {
+        self.lists.remove(&group);
+    }
+
     fn forget(&mut self) {
         self.lists.retain(|_, (_, at)| at.elapsed() < FRESH);
         if self.proofs.len() > MAX_PROOFS {
@@ -126,14 +133,21 @@ impl Stakes {
             let value = hash.iter().rev().fold(0.0, |sum, &b| sum * 256.0 + f64::from(b));
             (256.0 - f64::log2(value)) / proof.score as f64
         };
-        self.proofs
+        let votes = |id: &Hash| lists.iter().filter(|list| list.contains(id)).count();
+        let (sure, mut some): (Vec<_>, Vec<_>) = self
+            .proofs
             .iter()
             .filter(|(_, p)| p.expires == 0 || p.expires > time.into())
             .filter(|(_, p)| p.since.is_none_or(|at| at + DELAY < time))
-            .filter(|(id, _)| {
-                let votes = lists.iter().filter(|list| list.contains(*id)).count();
-                votes >= quorum && 4 * votes >= lists.len()
-            })
+            .filter(|(id, _)| votes(id) >= quorum && 4 * votes(id) >= lists.len())
+            .partition(|(id, _)| 2 * votes(id) > lists.len());
+        // The stakes themselves cannot be checked here: a few nodes could invent a huge one
+        let weight = |list: &[(&Hash, &Proof)]| list.iter().map(|(_, p)| p.score).sum::<u64>();
+        if weight(&some) > weight(&sure) / MINORITY {
+            some.clear();
+        }
+        sure.into_iter()
+            .chain(some)
             .min_by(|a, b| chance(a.0, a.1).total_cmp(&chance(b.0, b.1)))
             .map(|(_, p)| p.script.as_slice())
     }
@@ -249,14 +263,28 @@ mod tests {
         assert_eq!(stakes.winner(&[5; 32], 1000, 3), None);
         give(&mut stakes, 6, &[small.clone(), large.clone()]);
         assert_eq!(stakes.winner(&[5; 32], 1000, 3), Some(&[2, 2][..]));
-        // Known by enough nodes, but too young
+        // Known by every node, but too young
         stakes.start = Instant::now().checked_sub(2 * WARM).unwrap();
         stakes.proofs.remove(&read(&fake).unwrap().0);
-        for group in 1..4 {
+        for group in 1..7 {
             give(&mut stakes, group, &[small.clone(), large.clone(), fake.clone()]);
         }
         assert_eq!(stakes.winner(&[5; 32], 1000 + DELAY, 3), Some(&[2, 2][..]));
         assert_eq!(stakes.winner(&[5; 32], 1001 + DELAY, 3), Some(&[3, 3][..]));
+    }
+
+    #[test]
+    fn a_minority_cannot_invent_a_winner() {
+        let (real, fake, rare) = (proof(1_000_000, 1), proof(4_000_000_000, 2), proof(200_000, 3));
+        let wins = |odd: &Vec<u8>, mark: u8| {
+            let mut stakes = Stakes::new();
+            for group in 0..6 {
+                give(&mut stakes, group, &[&[real.clone()][..], if group < 3 { std::slice::from_ref(odd) } else { &[] }].concat());
+            }
+            (0..200).filter(|&i| stakes.winner(&[i; 32], 1000, 3) == Some(&[mark, mark][..])).count()
+        };
+        assert_eq!((wins(&fake, 2), wins(&fake, 1)), (0, 200));
+        assert!((10..70).contains(&wins(&rare, 3)));
     }
 
     #[test]

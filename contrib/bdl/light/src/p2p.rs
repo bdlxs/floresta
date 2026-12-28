@@ -294,6 +294,7 @@ impl Net {
 
     fn headers(&self, peer: &Peer, mut data: &[u8]) -> io::Result<()> {
         let items = count(&mut data).filter(|&n| n <= MAX_HEADERS).ok_or_else(|| bad("headers"))?;
+        let live = *lock(&peer.synced);
         let (mut last, mut orphan, mut fresh) = (None, false, false);
         for _ in 0..items {
             let raw: Header = take(&mut data, 80).ok_or_else(|| bad("headers"))?.try_into().unwrap();
@@ -303,7 +304,10 @@ impl Net {
             // One lock per header: checking scrypt must not hold back the miners
             let mut chain = lock(&self.chain);
             fresh |= chain.get(&crate::coin::block_hash(&raw)).is_none();
-            match chain.add(&raw, unix()) {
+            chain.live = live;
+            let added = chain.add(&raw, unix());
+            chain.live = true;
+            match added {
                 Ok(hash) => last = Some(hash),
                 Err(Refusal::Orphan) => {
                     orphan = true;
@@ -410,6 +414,7 @@ impl Net {
                     thread::spawn(move || {
                         let end = net.talk(id, address);
                         let met = lock(&net.peers).remove(&id).is_some();
+                        lock(&net.stakes).leave(group(address.ip()));
                         if let Err(e) = end.as_ref().map_err(|e| e.kind()) {
                             if e == io::ErrorKind::InvalidData {
                                 eprintln!("{symbol} left {address}: {}", end.unwrap_err());

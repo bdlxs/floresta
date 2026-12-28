@@ -60,6 +60,8 @@ pub struct Chain {
     entries: HashMap<Hash, Entry>,
     pub tip: Hash,
     file: Option<PathBuf>,
+    /// Whether headers come as they are found, not from a node that we are catching up with
+    pub live: bool,
 }
 
 impl Chain {
@@ -69,7 +71,7 @@ impl Chain {
         let first = Self::read(start).ok_or("Unreadable starting headers")?;
         let list = saved.as_ref().and_then(Self::read).filter(|list| list.0 + list.1.len() as u32 > first.0 + first.1.len() as u32);
         let (height, headers) = list.unwrap_or(first);
-        let mut chain = Self { coin, entries: HashMap::new(), tip: [0; 32], file };
+        let mut chain = Self { coin, entries: HashMap::new(), tip: [0; 32], file, live: true };
         for (i, header) in headers.iter().enumerate() {
             let hash = block_hash(header);
             if i > 0 && parent(header) != chain.tip {
@@ -170,7 +172,7 @@ impl Chain {
         if time > now + 7200 {
             return Err(Refusal::Early);
         }
-        let seen = if now.abs_diff(time) < 120 { now } else { time };
+        let seen = if self.live { now } else { time.min(now) };
         let work = base + self.coin.work(&past, bits);
         self.entries.insert(hash, Entry { header: *header, height, work, votes: vec![], own: None, seen });
         Ok(hash)
@@ -408,6 +410,8 @@ mod tests {
                 assert!(chain.entries.len() <= MOST);
             }
         }
+        // The time that a block gives matters only while we catch up
+        assert_eq!(chain.get(&good).unwrap().seen, 1000);
         assert!(chain.tip == good && chain.confirmed(&good) && chain.get(&root).is_some());
     }
 }
