@@ -143,7 +143,7 @@ impl Stakes {
             .partition(|(id, _)| 2 * votes(id) > lists.len());
         // The stakes themselves cannot be checked here: a few nodes could invent a huge one
         let mut room = sure.iter().map(|(_, p)| p.score).sum::<u64>() / MINORITY;
-        some.sort_by_key(|(id, p)| (p.score, **id));
+        some.sort_by_key(|(id, p)| (std::cmp::Reverse(votes(id)), p.score, **id));
         some.retain(|(_, p)| {
             let fits = p.score <= room;
             room -= if fits { p.score } else { 0 };
@@ -281,14 +281,18 @@ mod tests {
         let (real, fake, rare) = (proof(1_000_000, 1), proof(4_000_000_000, 2), proof(200_000, 3));
         let wins = |odd: &[Vec<u8>], mark: u8| {
             let mut stakes = Stakes::new();
-            for group in 0..6 {
-                give(&mut stakes, group, &[&[real.clone()][..], if group < 3 { odd } else { &[] }].concat());
+            for group in 0..8 {
+                // The first one of the list is known by four nodes, the others by three
+                let some = &odd[..if group < 3 { odd.len() } else { usize::from(group == 3) }];
+                give(&mut stakes, group, &[&[real.clone()][..], some].concat());
             }
             (0..200).filter(|&i| stakes.winner(&[i; 32], 1000, 3) == Some(&[mark, mark][..])).count()
         };
         assert_eq!((wins(&[fake.clone()], 2), wins(&[fake.clone()], 1)), (0, 200));
         // Nor can they push out a real proof that few nodes know
-        assert!(wins(&[rare.clone()], 3) > 10 && wins(&[rare.clone(), fake], 3) == wins(&[rare], 3));
+        assert!(wins(&[rare.clone()], 3) > 10 && wins(&[rare.clone(), fake], 3) == wins(&[rare.clone()], 3));
+        let small: Vec<_> = (0..20).map(|i| proof(9_000 + i, 4)).collect();
+        assert_eq!(wins(&[&[rare.clone()][..], &small].concat(), 3), wins(&[rare], 3));
     }
 
     #[test]

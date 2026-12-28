@@ -294,8 +294,13 @@ impl Net {
 
     fn headers(&self, peer: &Peer, mut data: &[u8]) -> io::Result<()> {
         let items = count(&mut data).filter(|&n| n <= MAX_HEADERS).ok_or_else(|| bad("headers"))?;
-        // Our tip comes again with each new block, more than that means that we were late
-        let live = items <= 2 && *lock(&peer.synced);
+        // Several new headers at once mean that we were late. Known ones say nothing.
+        let new = {
+            let chain = lock(&self.chain);
+            let known = |raw: &[u8]| chain.get(&crate::coin::block_hash(raw[..80].try_into().unwrap())).is_some();
+            data.chunks_exact(81).filter(|raw| !known(raw)).take(2).count()
+        };
+        let live = new < 2 && *lock(&peer.synced);
         let (mut last, mut orphan, mut fresh) = (None, false, false);
         for _ in 0..items {
             let raw: Header = take(&mut data, 80).ok_or_else(|| bad("headers"))?.try_into().unwrap();
