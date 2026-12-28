@@ -14,7 +14,7 @@ use crate::stake::{Order, Stakes};
 const WANTED: usize = 10;
 /// More on eCash, where the winner of each block depends on what the nodes know
 const WANTED_STAKES: usize = 14;
-const MAX_MESSAGE: usize = 2_000_000;
+const MAX_MESSAGE: usize = 4_000_000;
 const MAX_HEADERS: usize = 2000;
 /// Messages waiting for a node: a slower one is left
 const QUEUE: usize = 64;
@@ -169,6 +169,27 @@ impl Net {
         self.send(peer, "getavaproofs", &[])
     }
 
+    /// Looks at whom the last blocks paid, and asks a node for the one that we have to read.
+    fn review(&self) {
+        let (blocks, quorum) = {
+            let chain = lock(&self.chain);
+            let list = chain.back(&chain.tip, 100);
+            let blocks: Vec<_> =
+                list.iter().map(|e| (crate::coin::block_hash(&e.header), crate::chain::parent(&e.header), e.past().time)).collect();
+            (blocks, chain.coin.quorum)
+        };
+        let wanted = {
+            let mut stakes = lock(&self.stakes);
+            stakes.review(&blocks, quorum);
+            stakes.wanted
+        };
+        let peers: Vec<_> = lock(&self.peers).values().filter(|p| *lock(&p.synced)).cloned().collect();
+        if let (Some(hash), false) = (wanted, peers.is_empty()) {
+            let request = [&[1, 2, 0, 0, 0][..], &hash].concat();
+            let _ = self.send(&peers[random() as usize % peers.len()], "getdata", &request);
+        }
+    }
+
     /// Talks to one node until it leaves or lies.
     fn talk(&self, id: u64, address: SocketAddr) -> io::Result<()> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(6))?;
@@ -259,6 +280,7 @@ impl Net {
                 }
                 Ok(())
             }
+            "block" => lock(&self.stakes).block(data).ok_or_else(|| bad("block")),
             "avaproofs" => {
                 let mut order = lock(&peer.order);
                 if order.asked {
@@ -400,7 +422,8 @@ impl Net {
         };
         let active: Arc<Mutex<HashMap<u64, SocketAddr>>> = Arc::default();
         let (mut id, mut seeded, mut beat, mut saved) = (0u64, None::<Instant>, Instant::now(), Instant::now());
-        let mut beats = 0u32;
+        let (mut beats, mut looked) = (0u32, Instant::now());
+        let stakes = lock(&self.chain).coin.stakes();
         for address in &self.fixed {
             lock(&self.book).insert(*address, Instant::now());
         }
@@ -453,6 +476,10 @@ impl Net {
                 if let Err(e) = lock(&self.chain).save() {
                     eprintln!("{symbol} cannot save its headers: {e}");
                 }
+            }
+            if stakes && looked.elapsed() > Duration::from_secs(3) {
+                looked = Instant::now();
+                self.review();
             }
             // Our own block stops being the tip if the network ignores it
             let moved = { lock(&self.chain).select() };

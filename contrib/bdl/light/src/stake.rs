@@ -18,6 +18,8 @@ const WARM: Duration = Duration::from_secs(600);
 const FRESH: Duration = Duration::from_secs(2400);
 /// Proofs known by less than half of the nodes weigh at most this part of the others
 const MINORITY: u64 = 5;
+/// How many times we ask for the same block
+const TRIES: u32 = 8;
 
 pub struct Proof {
     /// The weight of the proof: 1 for 10,000 XEC
@@ -32,6 +34,14 @@ pub struct Stakes {
     proofs: HashMap<Hash, Proof>,
     /// What each group of nodes has
     lists: HashMap<u32, (HashSet<Hash>, Instant)>,
+    /// Who got a large part of the blocks that we read
+    paid: HashMap<Hash, Vec<Vec<u8>>>,
+    /// The next block to read
+    pub wanted: Option<Hash>,
+    asked: Option<Hash>,
+    tries: u32,
+    /// Proofs that the network skips for now
+    away: HashSet<Hash>,
     start: Instant,
 }
 
@@ -46,7 +56,16 @@ pub struct Order {
 
 impl Stakes {
     pub fn new() -> Self {
-        Self { proofs: HashMap::new(), lists: HashMap::new(), start: Instant::now() }
+        Self {
+            proofs: HashMap::new(),
+            lists: HashMap::new(),
+            paid: HashMap::new(),
+            wanted: None,
+            asked: None,
+            tries: 0,
+            away: HashSet::new(),
+            start: Instant::now(),
+        }
     }
 
     /// Reads the short list of a node, and returns the request for the proofs that we don't know.
@@ -121,18 +140,13 @@ impl Stakes {
         self.proofs.len()
     }
 
-    /// The script to pay in the block after this one.
-    pub fn winner(&self, before: &Hash, time: u32, quorum: usize) -> Option<&[u8]> {
+    /// The proofs that can win at this time, and whether nearly all nodes know them.
+    fn candidates(&self, time: u32, quorum: usize) -> Option<Vec<(&Hash, &Proof, bool)>> {
         let lists: Vec<_> = self.lists.values().filter(|(_, at)| at.elapsed() < FRESH).map(|(list, _)| list).collect();
         // Some proofs are only known by half of the nodes: with few answers they would come and go
         if lists.len() < 2 * quorum {
             return None;
         }
-        let chance = |id: &Hash, proof: &Proof| {
-            let hash = sha256d(&[&before[..], &id[..]].concat());
-            let value = hash.iter().rev().fold(0.0, |sum, &b| sum * 256.0 + f64::from(b));
-            (256.0 - f64::log2(value)) / proof.score as f64
-        };
         let votes = |id: &Hash| lists.iter().filter(|list| list.contains(id)).count();
         let (sure, mut some): (Vec<_>, Vec<_>) = self
             .proofs
@@ -140,20 +154,110 @@ impl Stakes {
             .filter(|(_, p)| p.expires == 0 || p.expires > time.into())
             .filter(|(_, p)| p.since.is_none_or(|at| at + DELAY < time))
             .filter(|(id, _)| votes(id) >= quorum && 4 * votes(id) >= lists.len())
-            .partition(|(id, _)| 2 * votes(id) > lists.len());
+            // Half of the nodes can look like a majority of the few that we ask
+            .map(|(id, p)| (id, p, 4 * votes(id) >= 3 * lists.len()))
+            .partition(|(id, ..)| 2 * votes(id) > lists.len());
         // The stakes themselves cannot be checked here: a few nodes could invent a huge one
-        let mut room = sure.iter().map(|(_, p)| p.score).sum::<u64>() / MINORITY;
-        some.sort_by_key(|(id, p)| (std::cmp::Reverse(votes(id)), p.score, **id));
-        some.retain(|(_, p)| {
+        let mut room = sure.iter().map(|(_, p, _)| p.score).sum::<u64>() / MINORITY;
+        some.sort_by_key(|(id, p, _)| (std::cmp::Reverse(votes(id)), p.score, **id));
+        some.retain(|(_, p, _)| {
             let fits = p.score <= room;
             room -= if fits { p.score } else { 0 };
             fits
         });
-        sure.into_iter()
-            .chain(some)
-            .min_by(|a, b| chance(a.0, a.1).total_cmp(&chance(b.0, b.1)))
-            .map(|(_, p)| p.script.as_slice())
+        Some(sure.into_iter().chain(some).collect())
     }
+
+    /// The script to pay in the block after this one.
+    pub fn winner(&self, before: &Hash, time: u32, quorum: usize) -> Option<&[u8]> {
+        let mut list = self.candidates(time, quorum)?;
+        list.retain(|(id, ..)| !self.away.contains(*id));
+        first(&list, before).map(|(_, p, _)| p.script.as_slice())
+    }
+
+    /// A proof that half of the nodes know comes and goes for hours: it counts unless the network
+    /// paid someone else the last time that it was first. `blocks` holds the last ones, newest
+    /// first: hash, parent and time. Sets the block that we have to read, if any.
+    pub fn review(&mut self, blocks: &[(Hash, Hash, u32)], quorum: usize) {
+        let (mut away, mut wanted) = (HashSet::new(), None);
+        let Some(list) = blocks.first().and_then(|b| self.candidates(b.2, quorum)) else { return };
+        for (id, proof, _) in list.iter().filter(|(.., sure)| !sure) {
+            let turn = blocks.iter().find(|b| first(&list, &b.1).is_some_and(|w| w.0 == *id));
+            match turn.map(|b| (b.0, self.paid.get(&b.0))) {
+                Some((_, Some(scripts))) if !scripts.contains(&proof.script) => {
+                    away.insert(**id);
+                }
+                Some((block, None)) => {
+                    wanted = Some(block);
+                    // Until we know, nothing changes
+                    away.extend(self.away.get(*id));
+                }
+                _ => {}
+            }
+        }
+        // A block that nobody gives, or too large for us, is not worth losing every node
+        self.tries = if wanted.is_some() && wanted == self.asked { self.tries + 1 } else { 0 };
+        self.asked = wanted;
+        if self.away != away {
+            eprintln!("staking proofs that the network skips: {}", away.len());
+        }
+        (self.away, self.wanted) = (away, wanted.filter(|_| self.tries < TRIES));
+        self.paid.retain(|hash, _| blocks.iter().any(|b| b.0 == *hash));
+    }
+
+    /// Reads the block that we wanted.
+    pub fn block(&mut self, raw: &[u8]) -> Option<()> {
+        let hash = sha256d(raw.get(..80)?);
+        if self.wanted != Some(hash) {
+            return Some(());
+        }
+        self.paid.insert(hash, paid(raw)?);
+        self.wanted = None;
+        Some(())
+    }
+}
+
+fn first<'a>(list: &[(&'a Hash, &'a Proof, bool)], before: &Hash) -> Option<(&'a Hash, &'a Proof, bool)> {
+    let chance = |id: &Hash, proof: &Proof| {
+        let hash = sha256d(&[&before[..], &id[..]].concat());
+        let value = hash.iter().rev().fold(0.0, |sum, &b| sum * 256.0 + f64::from(b));
+        (256.0 - f64::log2(value)) / proof.score as f64
+    };
+    list.iter().copied().min_by(|a, b| chance(a.0, a.1).total_cmp(&chance(b.0, b.1)))
+}
+
+/// The scripts that get a tenth of a block or more, if its transactions are the ones of its header.
+fn paid(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (header, mut data) = raw.split_at_checked(80)?;
+    let (mut hashes, mut outputs) = (vec![], vec![]);
+    for i in 0..count(&mut data)? {
+        let start = data;
+        take(&mut data, 4)?;
+        for _ in 0..count(&mut data)? {
+            take(&mut data, 36)?;
+            let size = count(&mut data)?;
+            take(&mut data, size)?;
+            take(&mut data, 4)?;
+        }
+        for _ in 0..count(&mut data)? {
+            let value = u64::from_le_bytes(take(&mut data, 8)?.try_into().ok()?);
+            let size = count(&mut data)?;
+            let script = take(&mut data, size)?;
+            if i == 0 {
+                outputs.push((value, script));
+            }
+        }
+        take(&mut data, 4)?;
+        hashes.push(sha256d(&start[..start.len() - data.len()]));
+    }
+    while hashes.len() > 1 {
+        hashes = hashes.chunks(2).map(|pair| sha256d(&[pair[0], *pair.last().unwrap()].concat())).collect();
+    }
+    if !data.is_empty() || hashes.first()?[..] != header[36..68] {
+        return None;
+    }
+    let total = outputs.iter().try_fold(0u64, |sum, (value, _)| sum.checked_add(*value))?;
+    Some(outputs.into_iter().filter(|(value, _)| *value >= total / 10).map(|(_, script)| script.to_vec()).collect())
 }
 
 fn write_count(out: &mut Vec<u8>, n: u16) {
@@ -293,6 +397,43 @@ mod tests {
         assert!(wins(&[rare.clone()], 3) > 10 && wins(&[rare.clone(), fake], 3) == wins(&[rare.clone()], 3));
         let small: Vec<_> = (0..20).map(|i| proof(9_000 + i, 4)).collect();
         assert_eq!(wins(&[&[rare.clone()][..], &small].concat(), 3), wins(&[rare], 3));
+    }
+
+    /// A block with two transactions, whose first one pays `mark`.
+    fn block(mark: u8) -> Vec<u8> {
+        let input = [&[1, 0, 0, 0, 1][..], &[0; 36], &[1, 9], &[0; 4]].concat();
+        let pay = |script: &[u8]| [&input[..], &[2], &90u64.to_le_bytes(), &[1, 0x51], &10u64.to_le_bytes(), &[2], script, &[0; 4]].concat();
+        let (a, b) = (pay(&[mark, mark]), pay(&[8, 8]));
+        let root = sha256d(&[sha256d(&a), sha256d(&b)].concat());
+        [&[0; 36][..], &root, &[0; 12], &[2], &a, &b].concat()
+    }
+
+    #[test]
+    fn a_rare_proof_counts_while_the_network_pays_it() {
+        let (real, rare) = (proof(1_000_000, 1), proof(200_000, 3));
+        let mut stakes = Stakes::new();
+        for group in 0..8 {
+            give(&mut stakes, group, &[&[real.clone()][..], if group < 5 { std::slice::from_ref(&rare) } else { &[] }].concat());
+        }
+        let parent = (0..=255).map(|i| [i; 32]).find(|p| stakes.winner(p, 1000, 3) == Some(&[3, 3][..])).unwrap();
+        // Nobody gives this block
+        for i in 0..20 {
+            stakes.review(&[([9; 32], parent, 1000)], 3);
+            assert_eq!(stakes.wanted.is_some(), i < TRIES);
+        }
+        for (mark, wins) in [(1, 1), (3, 3)] {
+            let raw = block(mark);
+            let hash = sha256d(&raw[..80]);
+            stakes.review(&[(hash, parent, 1000)], 3);
+            assert_eq!(stakes.wanted, Some(hash));
+            let mut lie = raw.clone();
+            let at = raw.windows(2).position(|w| w == [mark, mark]).unwrap();
+            lie[at] = 7;
+            assert!(stakes.block(&lie).is_none() && stakes.wanted.is_some());
+            stakes.block(&raw).unwrap();
+            stakes.review(&[(hash, parent, 1000)], 3);
+            assert_eq!((stakes.wanted, stakes.winner(&parent, 1000, 3)), (None, Some(&[wins, wins][..])));
+        }
     }
 
     #[test]
