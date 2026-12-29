@@ -245,6 +245,25 @@ class Sharing(unittest.TestCase):
             refused, writer = await login()
             self.assertIn("Too many processors", json.loads(refused)["error"]["message"])
             writer.close()
+            # Wallets have their own places, even when the processors have none left
+            hello = b'{"jsonrpc":"2.0","method":"server.version","id":0,"params":["StackWallet","1.4"]}\n'
+            closed, writer = await login()
+            self.assertEqual(json.loads(closed)["error"]["message"], "Electrum is not open")
+            writer.close()
+            table["electrum"] = table["routes"]["BXL"]["RANDOMX"]
+            routes.write_text(json.dumps(table))
+            rush = await asyncio.gather(*(login() for _ in range(door.MAX_WALLETS + 3)))
+            wallets = [m for m in rush if m[0] == b"work\n"]
+            self.assertEqual((len(wallets), front.wallets, front.cpus), (door.MAX_WALLETS,) * 2 + (door.MAX_CPUS,))
+            self.assertEqual(seen[door.MAX_CPUS:], [hello] * door.MAX_WALLETS)
+            refused, writer = await login()
+            self.assertIn("Too many wallets", json.loads(refused)["error"]["message"])
+            writer.close()
+            for _, w in wallets:
+                w.close()
+            await asyncio.sleep(.3)
+            self.assertEqual((front.wallets, front.miners), (0, door.MAX_CPUS))
+            hello = seen[0]
             miners[0][1].close()
             await asyncio.sleep(.3)
             self.assertEqual((front.cpus, front.miners), (door.MAX_CPUS - 1,) * 2)

@@ -11,7 +11,8 @@ XMRig speaks another protocol, that starts with "login": it always goes to BXL R
 
 The same port also takes, when ROUTES.json has them:
 - "tls": {"cert": "FILE", "key": "FILE"}: Stratum V1 over TLS. A renewed certificate is used at once.
-- "sv2": PORT of bdl-sv2, which translates Stratum V2 and comes back here.
+- "sv2": PORT of bdl-sv2, which translates Stratum V2 and comes back here;
+- "electrum": PORT of the BXL Electrum server, for wallets: they start with "server.version".
 """
 import argparse
 import asyncio
@@ -26,6 +27,7 @@ from solo_pool import MASK, word
 
 MAX_WAITING, MAX_MINERS = 100, 1000
 MAX_CPUS = 10  # The public relay has few places: keep most of them for the other miners
+MAX_WALLETS = 8  # Same reason
 HELLO = 20  # Seconds to log in
 SILENCE = 3600  # Seconds without a word from the miner before it is dropped
 LINE = 4096
@@ -67,7 +69,7 @@ def protocol(start):
 
 class Door:
     def __init__(self, file):
-        self.file, self.waiting, self.miners, self.cpus = file, 0, 0, 0
+        self.file, self.waiting, self.miners, self.cpus, self.wallets = file, 0, 0, 0, 0
         self.tls = self.tls_from = None
 
     def secure(self, files):
@@ -120,7 +122,7 @@ class Door:
         try:
             try:
                 if direct:
-                    pool = *await asyncio.open_connection("127.0.0.1", direct, limit=65536), False
+                    pool = *await asyncio.open_connection("127.0.0.1", direct, limit=65536), None
                 else:
                     pool = await asyncio.wait_for(self.hello(reader, writer), HELLO)
             finally:
@@ -136,13 +138,30 @@ class Door:
                     await asyncio.gather(*copies, return_exceptions=True)
                 finally:
                     self.miners -= 1
-                    self.cpus -= pool[2]
+                    self.leave(pool[2])
         except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, TimeoutError):
             pass
         finally:
             writer.close()
             if pool:
                 pool[1].close()
+
+    def leave(self, kind):
+        if kind:
+            setattr(self, kind, getattr(self, kind) - 1)
+
+    async def enter(self, kind, most, port, closed):
+        """A guest that takes one of a few places. The session gives it back."""
+        if getattr(self, kind) >= most:
+            raise ValueError(f"Too many {'processors' if kind == 'cpus' else 'wallets'} here, try again later")
+        if not port:
+            raise ValueError(closed)
+        setattr(self, kind, getattr(self, kind) + 1)  # Before the wait, or many could pass at once
+        try:
+            return *await asyncio.open_connection("127.0.0.1", port, limit=65536), kind
+        except BaseException:
+            self.leave(kind)
+            raise
 
     async def hello(self, reader, writer):
         """Returns the connection to the pool once the miner has logged in."""
@@ -155,24 +174,19 @@ class Door:
         while line := await reader.readline():
             message = json.loads(line)
             method, params = message["method"], message.get("params") or []
-            if method == "login" and agent is None:
+            if method in ("login", "server.version") and agent is None:
+                table = json.loads(self.file.read_text())
                 try:
-                    if self.cpus >= MAX_CPUS:
-                        raise ValueError("Too many processors here, try again later")
-                    port = json.loads(self.file.read_text())["routes"].get("BXL", {}).get("RANDOMX")
-                    if not port:
-                        raise ValueError("BXL RANDOMX is not open")
-                    self.cpus += 1  # Before the wait, or many could pass at once. The session gives it back
-                    try:
-                        pool = await asyncio.open_connection("127.0.0.1", port, limit=65536)
-                    except BaseException:
-                        self.cpus -= 1
-                        raise
+                    if method == "login":
+                        port = table["routes"].get("BXL", {}).get("RANDOMX")
+                        pool = await self.enter("cpus", MAX_CPUS, port, "BXL RANDOMX is not open")
+                    else:
+                        pool = await self.enter("wallets", MAX_WALLETS, table.get("electrum"), "Electrum is not open")
                 except (ValueError, OSError) as e:
                     await answer(message, error={"code": -1, "message": str(e) if type(e) is ValueError else "Pool unavailable"})
                     return None
                 pool[1].write(line)
-                return *pool, True
+                return pool
             if method == "mining.subscribe":
                 agent = str(params[0])[:64] if params else ""
                 await answer(message, [[["mining.notify", extra]], extra, 4])
@@ -197,7 +211,7 @@ class Door:
                         if reply["error"] or method == "mining.subscribe" and reply["result"][1] != extra:
                             raise ValueError("The pool did not follow the door")
                     pool[1].write(line)
-                    return *pool, False
+                    return *pool, None
                 except BaseException:
                     pool[1].close()
                     raise
