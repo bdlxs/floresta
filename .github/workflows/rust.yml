@@ -71,10 +71,10 @@ jobs:
       - name: Set up libbitcoinkernel
         uses: $/.github/actions/setup-libbitcoinkernel
 
-      - name: Install 1.85.0 Rust Toolchain
+      - name: Install 1.90.0 Rust Toolchain
         run: |
-          rustup toolchain install 1.85.0 --profile minimal --component rustfmt,clippy --no-self-update
-          rustup default 1.85.0
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default 1.90.0
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@c93ccc03e00cd0e08e494f5fd058a6c55a6a1907 # v2.82.8
@@ -146,10 +146,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install 1.85.0 Rust Toolchain and no-std Target
+      - name: Install 1.90.0 Rust Toolchain and no-std Target
         run: |
-          rustup toolchain install 1.85.0 --profile minimal --target thumbv7em-none-eabi --no-self-update
-          rustup default 1.85.0
+          rustup toolchain install 1.90.0 --profile minimal --target thumbv7em-none-eabi --no-self-update
+          rustup default 1.90.0
 
       - name: Install ARM GCC (for secp256k1-sys)
         run: |

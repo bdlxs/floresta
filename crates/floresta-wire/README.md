@@ -67,7 +67,7 @@ Example `peers.json`:
 
 ## Minimum Supported Rust Version (MSRV)
 
-This library should compile with any feature combination on **Rust 1.85.0**.
+This library should compile with any feature combination on **Rust 1.90.0**.
 
 ## License
 

@@ -3,7 +3,7 @@
 <p>
     <a href="https://crates.io/crates/floresta"><img src="https://img.shields.io/crates/v/floresta.svg"/></a>
     <a href="https://docs.rs/floresta"><img src="https://img.shields.io/badge/docs.rs-floresta-green"/></a>
-    <a href="https://blog.rust-lang.org/2025/02/20/Rust-1.85.0/"><img src="https://img.shields.io/badge/rustc-1.85.0%2B-orange.svg?label=MSRV"/></a>
+    <a href="https://blog.rust-lang.org/2025/09/18/Rust-1.90.0/"><img src="https://img.shields.io/badge/rustc-1.90.0%2B-orange.svg?label=MSRV"/></a>
     <a href="https://github.com/getfloresta/Floresta/blob/master/LICENSE.md"><img src="https://img.shields.io/badge/License-MIT%2FApache--2.0-red.svg"/></a>
 </p>
 
@@ -56,7 +56,7 @@ Usage examples are available under the [`examples`](./examples) directory.
 
 ## Minimum Supported Rust Version
 
-This library should compile with any combination of features on Rust 1.85.0.
+This library should compile with any combination of features on Rust 1.90.0.
 
 ## License
 
