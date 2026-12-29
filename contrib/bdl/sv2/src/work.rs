@@ -101,7 +101,8 @@ pub fn login(identity: &str) -> (String, String) {
         return (user.to_string(), choice.to_string());
     }
     let lower = identity.to_lowercase();
-    let coins = [("bxl1", "BXL"), ("dgb1", "DGB"), ("pc1", "PPC"), ("bitcoincash:", "BCH"), ("ecash:", "XEC")];
+    let coins =
+        [("bxl1", "BXL"), ("dgb1", "DGB"), ("pc1", "PPC"), ("lcc1", "LCC"), ("bitcoincash:", "BCH"), ("ecash:", "XEC")];
     let coin = coins.iter().find(|(start, _)| lower.starts_with(start));
     (identity.to_string(), coin.map_or("x".into(), |(_, coin)| format!("c={coin}")))
 }
@@ -156,6 +157,7 @@ mod tests {
         assert_eq!(login("bxl1qa.rig"), both("bxl1qa.rig", "c=BXL"));
         assert_eq!(login("bxl1qa.rig/c=BXL,m=PROP"), both("bxl1qa.rig", "c=BXL,m=PROP"));
         assert_eq!(login("ecash:qa"), both("ecash:qa", "c=XEC"));
+        assert_eq!(login("lcc1qa.rig"), both("lcc1qa.rig", "c=LCC"));
         assert_eq!(login("bc1qa+nc1qb.rig"), both("bc1qa+nc1qb.rig", "x"));
     }
 

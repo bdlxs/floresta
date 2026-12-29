@@ -12,6 +12,7 @@ connection, so the pool keeps its own rules, limits and accounts.
   Without it, the address tells the coin (`bxl1`, `dgb1`, `pc1`, `ecash:`, `bitcoincash:`), or else the
   pool chooses.
 - The link to the pool is not encrypted: keep both on the same machine.
+- Litecoin Cash (`lcc1`) is Stratum V1 only because V2 cannot signal its narrower version-rolling mask.
 
 With `"sv2": PORT` in its settings, `door.py` recognises V2 on the common port and sends it here.
 

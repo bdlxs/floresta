@@ -23,10 +23,11 @@ COINS = {
     "DGB": (3386, LIGHT / "bdl-light-dgb/.cookie", 3372),
     "BCH": (3384, LIGHT / "bdl-light-bch/.cookie", 3373),
     "XEC": (3385, LIGHT / "bdl-light-xec/.cookie", 3374),
+    "LCC": (39903, DATA / "lcc/.cookie", 3375),
 }
 # HTTP ports of the PPLNS and PROP pools of each coin. Namecoin is merged with Bitcoin, in solo only.
 SHARED = {"BXL": (3351, 3352), "BTC": (3353, 3354), "PPC": (3355, 3356),
-          "DGB": (3357, 3358), "BCH": (3359, 3360), "XEC": (3361, 3362)}
+          "DGB": (3357, 3358), "BCH": (3359, 3360), "XEC": (3361, 3362), "LCC": (3363, 3364)}
 BARS, AVERAGE, PERIOD, KEEP = 20, 100, 10, 90
 board = {coin: {"coin": coin, "state": "waiting"} for coin in COINS}
 modes = {coin: [] for coin in [*COINS, "BXL"]}
@@ -132,7 +133,8 @@ SHAPES = [(re.compile(shape), coins) for shape, coins in (
     (r"bxl1[a-z0-9]{39,59}", ["BXL"]), (r"bc1[a-z0-9]{39,59}", ["BTC"]), (r"dgb1[a-z0-9]{39,59}", ["DGB"]),
     (r"pc1[a-z0-9]{39,59}", ["PPC"]), (r"(bitcoincash:)?[qp][a-z0-9]{41}", ["BCH"]), (r"(ecash:)?[qp][a-z0-9]{41}", ["XEC"]),
     (r"[13][1-9A-HJ-NP-Za-km-z]{25,34}", ["BTC", "BCH", "XEC"]), (r"[DS][1-9A-HJ-NP-Za-km-z]{25,34}", ["DGB"]),
-    (r"[Pp][1-9A-HJ-NP-Za-km-z]{25,34}", ["PPC"]))]
+    (r"[Pp][1-9A-HJ-NP-Za-km-z]{25,34}", ["PPC"]), (r"C[1-9A-HJ-NP-Za-km-z]{25,34}", ["LCC"]),
+    (r"lcc1[a-z0-9]{39,59}", ["LCC"]))]
 EACH, ALL, FRESH = 30, 600, 10  # Questions a minute for a visitor and for everyone, seconds an answer is kept
 busy, lock, answers, asked = threading.Semaphore(4), threading.Lock(), {}, {"minute": 0}
 
@@ -153,7 +155,7 @@ def allowed(visitor):
 
 def rewards(address, visitor):
     """HTTP status and body."""
-    if address == address.upper():
+    if not address.startswith("C") and address == address.upper():
         address = address.lower()
     coins = [coin for shape, known in SHAPES if shape.fullmatch(address) for coin in known]
     if not coins:

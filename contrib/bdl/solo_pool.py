@@ -34,10 +34,11 @@ REFRESH = 20  # Seconds between two jobs on the same block
 GRACE = 5  # Shared blocks: how long the job before the last one is still accepted
 WINDOW = 600  # Seconds of shares used to estimate the hashrate
 MASK = 0x1fffe000
+LCC_MASK = 0x0000e000
 UNITS = {"XEC": 100, "PPC": 10**6}
 MATURE = {"PPC": 500}  # Blocks before a reward can be spent, 100 on the other coins
 SHOWN = 50  # Payments listed for a miner
-# Seconds between two SHA-256d blocks. Peercoin mixes them with proof of stake, at no fixed pace.
+# Seconds between SHA-256d blocks on coins with a fixed pace.
 SPACING = {"BTC": 600, "NMC": 600, "BCH": 600, "XEC": 600, "DGB": 75, "BXL": 60}
 HRP = {"main": "bxl", "regtest": "rbxl"}
 CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -58,7 +59,10 @@ class Node(Core):
         state = await self.call("getblockchaininfo")
         if state["chain"] != self.network or state.get("initialblockdownload", True) and self.network == "main":
             raise ValueError("The node is not synced")
-        template = await self.call("getblocktemplate", {"rules": ["segwit"]})
+        options = {"rules": ["segwit"]}
+        if self.symbol == "LCC":
+            options["powalgo"] = "sha256d"
+        template = await self.call("getblocktemplate", options)
         if template.get("dryrun"):
             raise ValueError("The node is in dry run")
         validate_template(template, self.symbol, self.network)
@@ -249,6 +253,9 @@ class Pool:
         self.miners[key] = None
         jobs, seen = collections.OrderedDict(), set()
         subscribed, user, address, script, second, mask = False, None, None, None, None, 0
+        lcc = self.node.symbol == "LCC"
+        allowed_mask = LCC_MASK if lcc else MASK
+        tell_mask = False
         share_target, sent = DIFF_ONE // self.difficulty, 0
 
         def write(**message):
@@ -290,6 +297,8 @@ class Pool:
                 # Otherwise a miner could stay on an old split that pays it better
                 raise ValueError("Stale job")
             extra2, timestamp, nonce = map(word, params[2:5])
+            if lcc and nonce == 192:
+                raise ValueError("Nonce reserved for Hive")
             version = job.template["version"]
             if len(params) == 6:
                 bits = word(params[5])
@@ -361,9 +370,12 @@ class Pool:
                                 raise ValueError("Invalid extranonce")
                         subscribed = True
                         result = [[["mining.notify", extra.hex()]], extra.hex(), 4]
-                    elif method == "mining.configure" and user is None:
+                    elif method == "mining.configure" and (user is None or not mask):
                         if "version-rolling" in params[0]:
-                            mask = word(params[1].get("version-rolling.mask", "ffffffff")) & MASK
+                            requested = word(params[1].get("version-rolling.mask", "ffffffff")) & MASK
+                            mask = requested & allowed_mask
+                            # The door has already answered a configure it replays before login.
+                            tell_mask = self.door and user is None and mask != requested
                         result = {"version-rolling": bool(mask), "version-rolling.mask": f"{mask:08x}"}
                     elif method == "mining.authorize" and subscribed and user is None:
                         name = params[0]
@@ -387,6 +399,8 @@ class Pool:
                     code = {"Stale job": 21, "Duplicate share": 22, "Low difficulty": 23, "Unauthorized worker": 24}
                     error = [code.get(reason, 20), reason[:80], None]
                 write(id=message.get("id"), result=result, error=error)
+                if method == "mining.authorize" and result and tell_mask:
+                    write(id=None, method="mining.set_version_mask", params=[f"{mask:08x}"])
                 await asyncio.wait_for(writer.drain(), 5)
                 if len(seen) >= MAX_SEEN:
                     break  # It comes back with another extranonce, so old shares can't be reused
@@ -497,7 +511,7 @@ running = set()
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coin", choices=["BTC", "BCH", "XEC", "DGB", "PPC", "BXL"], default="BTC")
+    parser.add_argument("--coin", choices=["BTC", "BCH", "XEC", "DGB", "PPC", "BXL", "LCC"], default="BTC")
     parser.add_argument("--scheme", choices=SCHEMES, default="SOLO", help="who a block pays")
     parser.add_argument("--nmc-rpc", type=int, help="Namecoin node, for merged mining with Bitcoin")
     parser.add_argument("--nmc-cookie", type=Path)

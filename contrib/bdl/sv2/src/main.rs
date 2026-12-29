@@ -59,6 +59,10 @@ struct Account {
     early: Vec<Value>, // Messages that came with the answers
 }
 
+fn narrows_mask(negotiated: u32, announced: &Value) -> bool {
+    announced.as_str().and_then(|mask| u32::from_str_radix(mask, 16).ok()).is_some_and(|mask| negotiated & !mask != 0)
+}
+
 fn log_in(pool: &mut Pool, agent: &str, user: &str, password: &str) -> io::Result<Account> {
     let mut account = Account { prefix: vec![], size: 0, mask: 0, early: vec![] };
     let options = json!([["version-rolling"], {"version-rolling.mask": hex(&MASK.to_be_bytes())}]);
@@ -123,6 +127,13 @@ impl Miner {
                 let wanted = message["params"][0].as_f64().filter(|d| *d > 0.0 && d.is_finite());
                 self.difficulty = wanted.ok_or_else(|| bad("difficulty"))?;
                 Ok(())
+            }
+            Some("mining.set_version_mask") if narrows_mask(self.account.mask, &message["params"][0]) => {
+                let why = "stratum-v1-only";
+                if self.told.is_none() {
+                    self.send(Out::default().u32(self.request).short(why.as_bytes()).frame(OPEN_ERROR))?;
+                }
+                Err(bad(why))
             }
             Some("mining.notify") => self.work(Job::read(&message["params"]).ok_or_else(|| bad("job"))?),
             Some(_) => Ok(()),
@@ -449,6 +460,16 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_mask_must_keep_all_negotiated_bits() {
+        assert!(narrows_mask(MASK, &json!("0000e000")));
+        assert!(narrows_mask(MASK, &json!("00000000")));
+        assert!(narrows_mask(MASK, &json!("ffffc000")));
+        assert!(!narrows_mask(MASK, &json!("1fffe000")));
+        assert!(!narrows_mask(MASK, &json!("ffffffff")));
+        assert!(!narrows_mask(0, &json!("00000000")));
+    }
 
     #[test]
     fn a_slow_hello_has_an_end() {
