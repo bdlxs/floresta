@@ -1,7 +1,7 @@
 """Solo pool: Stratum V1 for miners, public figures over HTTP.
 
 Bitcoin runs on Floresta, the other coins on their own node. With Namecoin as a second node, a
-Bitcoin miner who logs in with BTC_ADDRESS+NMC_ADDRESS.name mines both at the same time.
+Bitcoin or BXL miner who logs in with ADDRESS+NMC_ADDRESS.name mines both at the same time.
 
 Reuses the coinbase and block code of the BDL pool. Compared with its server, miners learn about
 a new block at once and stay connected while the next template is being prepared. Only listens on
@@ -493,7 +493,7 @@ class Pool:
 
 
 async def join(ledger, address):
-    """Waits for the second node. Bitcoin goes on without it."""
+    """Waits for the second node. The first coin goes on without it."""
     while ledger.fee is None:
         try:
             ledger.fee = await ledger.node.script(address)
@@ -513,7 +513,7 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coin", choices=["BTC", "BCH", "XEC", "DGB", "PPC", "BXL", "LCC"], default="BTC")
     parser.add_argument("--scheme", choices=SCHEMES, default="SOLO", help="who a block pays")
-    parser.add_argument("--nmc-rpc", type=int, help="Namecoin node, for merged mining with Bitcoin")
+    parser.add_argument("--nmc-rpc", type=int, help="Namecoin node, for merged mining with Bitcoin or BXL")
     parser.add_argument("--nmc-cookie", type=Path)
     parser.add_argument("--nmc-fee-address")
     parser.add_argument("--chain", choices=["main", "regtest"], default="main")
@@ -537,8 +537,8 @@ async def main():
     follow = [asyncio.create_task(node.follow())]
     main_chain, aux = Ledger(node, await node.script(args.fee_address), args.folder), None
     if args.nmc_rpc:
-        if args.coin != "BTC":
-            raise ValueError("Only Bitcoin is merged with Namecoin")
+        if args.coin not in ("BTC", "BXL"):
+            raise ValueError("Only Bitcoin and BXL are merged with Namecoin")
         other = Node(args.nmc_rpc, args.nmc_cookie, "NMC", args.chain)
         aux = Ledger(other, None, args.folder / "nmc")
         follow.append(asyncio.create_task(join(aux, args.nmc_fee_address)))
